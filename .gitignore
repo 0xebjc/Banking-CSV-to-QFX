@@ -1,0 +1,35 @@
+# User transaction data — never commit actual exports or generated outputs.
+# Directory structure is preserved via .gitkeep files in each subdir.
+*.csv
+*.qfx
+*.ofx
+
+# Defensive: account numbers must never be checked in. Block any config file
+# that might contain them — populate accounts.ini locally only (see template).
+accounts.*
+secrets.*
+*.secret
+*.secret.*
+
+# Allow .gitkeep placeholders, the accounts.ini template, and the
+# accounts.py source module through (the broad accounts.* rule above would
+# otherwise hide our own code).
+!.gitkeep
+!csv_sources/accounts.ini.template
+!accounts.py
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
