@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
 """CLI: convert bank CSV exports to QFX for YNAB / Quicken import.
 
-Filename convention:  YYYYMMDD_<type-token>_<digits>[_(<note>)].csv
+Filename convention:  YYYYMMDD_<bank>_<type>_<digits>[_(<note>)].csv
 
-  20260507_cc_1234.csv               # Credit Card, last-4 of account
-  20260507_credit-card_1234.csv      # same, full canonical token
-  20260507_ca_4567.csv               # Checking
-  20260507_sa_75678.csv              # Savings, 5-digit suffix
-  20260507_cc_1234_(current).csv     # postfix annotation — preserved in output
-  20260507_cc_1234_(30-60-days-back).csv
+  20260507_bofa_cc_1234.csv               # BofA Credit Card, last-4
+  20260507_bofa_credit-card_1234.csv      # same, canonical type token
+  20260507_usaa_ca_4567.csv               # USAA Checking
+  20260507_usaa_sa_75678.csv              # USAA Savings, 5-digit suffix
+  20260507_usbank_ca_9876_(current).csv   # postfix annotation preserved
+  20260507_bofa_cc_1234_(30-60-days-back).csv
+
+Bank tokens (`bofa`, `usaa`, `usbank`) and type tokens (`cc`, `ca`,
+`sa`, etc.) live in `banks.py` → BANK_ALIASES / ACCOUNT_TYPE_ALIASES.
+Both csv_sources/ and qfx_converted_output/ are flat directories — no
+per-bank subfolders.
 
 Account matching is right-aligned: the trailing digits in the filename
 must equal a full Account Number, or be a 4+-digit suffix of one. Middle
@@ -18,7 +23,7 @@ Modes:
 
   1. Batch (no args)
        python convert.py
-     Walks every csv_sources/<bank>/*.csv. Bad files are logged to
+     Walks every csv_sources/*.csv. Bad files are logged to
      logs/<timestamp>_run_errors.log and skipped; good files convert.
 
   2. Single file
@@ -48,6 +53,7 @@ from banks import (
     Bank,
     known_account_type_tokens,
     resolve_account_type,
+    resolve_bank,
 )
 from intake import ingest_downloaded
 from ofx import write_qfx
@@ -76,53 +82,42 @@ def _list_csv_files(directory: Path) -> List[Path]:
     )
 
 
-def _find_bank_dir(canonical_csv_dir: str) -> Optional[Path]:
-    """Locate csv_sources/<canonical_csv_dir>/ with case-insensitive
-    matching, so the user's `BofA/` works the same as the registry's
-    canonical `bofa/`."""
-    if not CSV_SOURCES.is_dir():
-        return None
-    target = canonical_csv_dir.lower()
-    for d in CSV_SOURCES.iterdir():
-        if d.is_dir() and d.name.lower() == target:
-            return d
-    return None
-
-
 def _list_banks() -> None:
     print("Supported banks:")
     width = max(len(k) for k in BANKS)
     for key, bank in sorted(BANKS.items()):
-        print(f"  {key:<{width}}  {bank.display_name}  (csv dir: {bank.csv_dir})")
+        print(f"  {key:<{width}}  {bank.display_name}  (token: {bank.bank_token})")
 
 
-# Filename: YYYYMMDD_<type-token>_<digits>[_(<note>)].csv
+# Filename: YYYYMMDD_<bank-token>_<type-token>_<digits>[_(<note>)].csv
 #
 # Strict format:
 #   - MUST start with an 8-digit date (YYYYMMDD)
-#   - Then _<type-token>_<digits>
+#   - Then _<bank-token>_<type-token>_<digits>
 #   - Optional _(<note>) postfix annotating the export window
 #     (e.g. "current", "last-30-days", "30-60-days-back"). Any text other
 #     than `)` is allowed inside the parens. The note is preserved
-#     through to the output .qfx filename but does not affect account
-#     matching.
+#     through to the output .qfx filename but does not affect matching.
 # Used with re.fullmatch so any extra text rejects the filename.
 _FILENAME_RE = re.compile(
-    r"\d{8}_([a-zA-Z][a-zA-Z0-9-]*)_(\d{2,})(?:_\([^)]*\))?"
+    r"\d{8}_([a-zA-Z][a-zA-Z0-9-]*)_([a-zA-Z][a-zA-Z0-9-]*)_(\d{2,})(?:_\([^)]*\))?"
 )
 
 
-def _parse_filename(name: str) -> Tuple[Optional[str], Optional[str]]:
-    """Return (account_type_token, digits) or (None, None) on no match.
-    The filename stem must fully match YYYYMMDD_<token>_<digits>[_(<note>)]."""
+def _parse_filename(
+    name: str,
+) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    """Return (bank_token, account_type_token, digits) or (None, None, None)
+    on no match. The filename stem must fully match
+    YYYYMMDD_<bank>_<type>_<digits>[_(<note>)]."""
     m = _FILENAME_RE.fullmatch(Path(name).stem)
     if m:
-        return m.group(1), m.group(2)
-    return None, None
+        return m.group(1), m.group(2), m.group(3)
+    return None, None, None
 
 
 def _output_path_for(input_csv: Path) -> Path:
-    """csv_sources/<bank>/foo.csv → qfx_converted_output/<bank>/foo.qfx.
+    """csv_sources/foo.csv → qfx_converted_output/foo.qfx.
     Paths outside csv_sources/ get their .qfx written next to the input."""
     parts = input_csv.parts
     if CSV_SOURCES.name in parts:
@@ -154,58 +149,67 @@ def _resolve_via_filename(csv_path: Path, rows: List[dict]) -> Tuple[str, str]:
     Raises ResolutionError on any per-file resolution failure so callers
     can decide whether to abort or accumulate.
     """
-    raw_token, digits = _parse_filename(csv_path.name)
-    if not raw_token or not digits:
+    bank_tok, type_tok, digits = _parse_filename(csv_path.name)
+    if not bank_tok or not type_tok or not digits:
         raise ResolutionError(
-            f"filename does not match YYYYMMDD_<type-token>_<digits>[_(<note>)].csv "
-            f"(e.g. 20260507_cc_1234.csv or 20260507_cc_1234_(current).csv) — "
-            f"the 8-digit date prefix, type token, and digits are all required"
+            f"filename does not match "
+            f"YYYYMMDD_<bank>_<type>_<digits>[_(<note>)].csv "
+            f"(e.g. 20260507_bofa_cc_1234.csv) — the 8-digit date, bank "
+            f"token, type token, and digits are all required"
         )
 
-    canonical_type = resolve_account_type(raw_token)
+    canonical_bank = resolve_bank(bank_tok)
+    if canonical_bank is None:
+        raise ResolutionError(
+            f"filename bank token '{bank_tok}' is not a known bank "
+            f"(see BANK_ALIASES in banks.py)"
+        )
+
+    canonical_type = resolve_account_type(type_tok)
     if canonical_type is None:
         valid = ", ".join(known_account_type_tokens())
         raise ResolutionError(
-            f"filename type token '{raw_token}' is not a known account type. "
-            f"Allowed: {valid}"
+            f"filename type token '{type_tok}' is not a known account "
+            f"type. Allowed: {valid}"
         )
 
-    by_type = [
+    by_bt = [
         r for r in rows
-        if r.get("account_type", "").strip().lower() == canonical_type.lower()
+        if r.get("bank", "").strip().lower() == canonical_bank.lower()
+        and r.get("account_type", "").strip().lower() == canonical_type.lower()
     ]
-    if not by_type:
+    if not by_bt:
         raise ResolutionError(
-            f"filename says this is a {canonical_type} account, but "
-            f"accounts.ini has no row with Account Type='{canonical_type}'"
+            f"filename says this is a {canonical_bank} {canonical_type} "
+            f"account, but accounts.ini has no matching row"
         )
 
-    matches = find_matching_rows(digits, by_type)
+    matches = find_matching_rows(digits, by_bt)
     if len(matches) == 1:
         row = matches[0]
     elif len(matches) > 1:
         nums = ", ".join(r["account_number"] for r in matches)
         raise ResolutionError(
-            f"digits '{digits}' match multiple {canonical_type} accounts "
-            f"({nums}). Rename the file with a longer suffix or the full "
-            f"Account Number to disambiguate"
+            f"digits '{digits}' match multiple {canonical_bank} "
+            f"{canonical_type} accounts ({nums}). Rename with a longer "
+            f"suffix or the full Account Number"
         )
     else:
-        # Try a global match — if those digits belong to a different
-        # account type, point the user at the right folder/token.
+        # Helpful hint: do those digits match an account at a DIFFERENT
+        # bank/type? If so, the filename token is probably wrong.
         other = find_matching_rows(digits, rows)
         if other:
             first = other[0]
             raise ResolutionError(
-                f"no {canonical_type} account with digits '{digits}' in "
-                f"accounts.ini, but those digits match a "
+                f"no {canonical_bank} {canonical_type} account with digits "
+                f"'{digits}' in accounts.ini, but those digits match a "
                 f"{first.get('bank')} {first.get('account_type')} account "
-                f"({first['account_number']}) — check the filename's type "
-                f"token (or which folder you put the file in)"
+                f"({first['account_number']}) — check the filename's bank "
+                f"or type token"
             )
         raise ResolutionError(
-            f"no {canonical_type} account with digits '{digits}' in "
-            f"accounts.ini — add the account or rename the file"
+            f"no {canonical_bank} {canonical_type} account with digits "
+            f"'{digits}' in accounts.ini — add the account or rename the file"
         )
 
     bank_key = bank_key_for(row, BANKS)
@@ -248,52 +252,9 @@ def _print_summary(errors: List[Tuple[Path, str]], log_path: Optional[Path]) -> 
     )
 
 
-def _process_dir(
-    bank_dir: Path,
-    rows: List[dict],
-    output_override: Optional[Path],
-) -> Tuple[int, int, List[Tuple[Path, str]]]:
-    """Process every CSV in one bank dir. Returns (converted, txn_total, errors).
-
-    The directory must already be confirmed as a registered bank dir;
-    callers do that filtering. Inside, the file's resolved bank
-    (from filename → accounts.ini) must agree with this directory's
-    bank — anything else is logged as a "wrong directory" error.
-    """
-    errors: List[Tuple[Path, str]] = []
-    converted = 0
-    txn_total = 0
-    for csv_path in _list_csv_files(bank_dir):
-        try:
-            full_acct, resolved_key = _resolve_via_filename(csv_path, rows)
-        except ResolutionError as e:
-            errors.append((csv_path, str(e)))
-            continue
-        resolved_bank = BANKS[resolved_key]
-        if resolved_bank.csv_dir.lower() != bank_dir.name.lower():
-            errors.append((
-                csv_path,
-                f"resolves to {resolved_bank.bank_label} "
-                f"{resolved_bank.account_type_label} but is sitting under "
-                f"csv_sources/{bank_dir.name}/ — move it under "
-                f"csv_sources/{resolved_bank.csv_dir}/",
-            ))
-            continue
-        try:
-            n = _convert_one(csv_path, resolved_bank, full_acct, output_override)
-            converted += 1
-            txn_total += n
-        except ResolutionError as e:
-            errors.append((csv_path, str(e)))
-        except Exception as e:
-            errors.append((csv_path, f"parser/writer failed: {e}"))
-    return converted, txn_total, errors
-
-
 def _run_batch(rows: List[dict], output_override: Optional[Path]) -> int:
-    """Walk csv_sources/<bank>/*.csv across all registered banks.
-    Per-file errors are logged and the file is skipped; good files still
-    convert.
+    """Walk csv_sources/*.csv (flat). Per-file errors are logged and the
+    file is skipped; good files still convert.
 
     Before converting, runs ingest_downloaded() to move and rename any
     new CSVs the user has dropped into ./downloaded/. Ingest errors are
@@ -307,25 +268,27 @@ def _run_batch(rows: List[dict], output_override: Optional[Path]) -> int:
     if moved:
         print(f"Ingested {moved} file(s) from downloaded/")
 
-    registered_dirs_ci = {b.csv_dir.lower() for b in BANKS.values()}
     all_errors: List[Tuple[Path, str]] = list(ingest_errors)
-    total_converted = 0
-    total_txns = 0
+    converted = 0
+    txn_total = 0
 
-    for bank_dir in sorted(p for p in CSV_SOURCES.iterdir() if p.is_dir()):
-        if bank_dir.name.lower() not in registered_dirs_ci:
-            for stray in _list_csv_files(bank_dir):
-                all_errors.append((
-                    stray,
-                    f"csv_sources/{bank_dir.name}/ is not a registered bank directory",
-                ))
+    for csv_path in _list_csv_files(CSV_SOURCES):
+        try:
+            full_acct, bank_key = _resolve_via_filename(csv_path, rows)
+        except ResolutionError as e:
+            all_errors.append((csv_path, str(e)))
             continue
-        c, t, e = _process_dir(bank_dir, rows, output_override)
-        total_converted += c
-        total_txns += t
-        all_errors.extend(e)
+        bank = BANKS[bank_key]
+        try:
+            n = _convert_one(csv_path, bank, full_acct, output_override)
+            converted += 1
+            txn_total += n
+        except ResolutionError as e:
+            all_errors.append((csv_path, str(e)))
+        except Exception as e:
+            all_errors.append((csv_path, f"parser/writer failed: {e}"))
 
-    print(f"\nDone: {total_converted} file(s) converted, {total_txns} transactions.")
+    print(f"\nDone: {converted} file(s) converted, {txn_total} transactions.")
     log_path = _write_error_log(all_errors)
     _print_summary(all_errors, log_path)
     return 1 if all_errors else 0

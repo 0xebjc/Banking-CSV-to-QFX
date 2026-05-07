@@ -9,18 +9,20 @@ Workflow:
   3. For each .csv in downloaded/, find a digit run in the filename
      that matches exactly one Account Number in accounts.ini (full or
      4+-digit suffix).
-  4. Move the file to csv_sources/<bank>/ with the canonical name
-            YYYYMMDD_<token>_<digits>_(<note>).csv
+  4. Move the file to csv_sources/ (flat — no per-bank subdir) with
+     the canonical name
+            YYYYMMDD_<bank>_<type>_<digits>_(<note>).csv
      where:
        YYYYMMDD - file's mtime
-       <token>  - the bank's preferred short token (cc, ca, sa, ...)
+       <bank>   - bank token from BANKS (e.g., bofa, usaa, usbank)
+       <type>   - the bank's preferred short type token (cc, ca, sa, ...)
        <digits> - the digit run that matched
        <note>   - the rest of the original stem with leading/trailing
                   non-alphanumerics stripped; internal punctuation is
                   preserved. Empty if nothing remains.
   5. If the destination filename already exists, append `_1`, `_2`,
      etc. inside the parens until unique:
-            YYYYMMDD_<token>_<digits>_(<note>_1).csv
+            YYYYMMDD_<bank>_<type>_<digits>_(<note>_1).csv
 
 Files that don't match any account in accounts.ini are LEFT in
 downloaded/ and reported as errors. Files are moved (not copied) when
@@ -36,7 +38,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from accounts import MIN_SUFFIX_LEN, bank_key_for, find_matching_rows
-from banks import BANKS, PREFERRED_TYPE_TOKEN
+from banks import BANKS, PREFERRED_TYPE_TOKEN, resolve_account_type, resolve_bank
 
 DOWNLOADED_DIR = Path("downloaded")
 CSV_SOURCES = Path("csv_sources")
@@ -44,9 +46,9 @@ CSV_SOURCES = Path("csv_sources")
 _DIGIT_RUN_RE = re.compile(r"\d+")
 _EDGE_PUNCT_RE = re.compile(r"^[^A-Za-z0-9]+|[^A-Za-z0-9]+$")
 # Canonical form already produced by a previous ingest:
-#   YYYYMMDD_<token>_<digits>[_(<note>)]
+#   YYYYMMDD_<bank>_<type>_<digits>[_(<note>)]
 _CANONICAL_RE = re.compile(
-    r"(\d{8})_([a-zA-Z][a-zA-Z0-9-]*)_(\d{2,})(?:_\(([^)]*)\))?"
+    r"(\d{8})_([a-zA-Z][a-zA-Z0-9-]*)_([a-zA-Z][a-zA-Z0-9-]*)_(\d{2,})(?:_\(([^)]*)\))?"
 )
 
 
@@ -107,10 +109,16 @@ def _extract_note(stem: str, matched_run: str) -> str:
 
 
 def build_canonical_stem(
-    date: str, token: str, digits: str, note: str, n: int = 0
+    date: str,
+    bank_token: str,
+    type_token: str,
+    digits: str,
+    note: str,
+    n: int = 0,
 ) -> str:
-    """Compose the destination filename stem (no .csv extension)."""
-    base = f"{date}_{token}_{digits}"
+    """Compose the destination filename stem (no .csv extension):
+    YYYYMMDD_<bank>_<type>_<digits>[_(<note>)]"""
+    base = f"{date}_{bank_token}_{type_token}_{digits}"
     if n == 0:
         return f"{base}_({note})" if note else base
     if note:
@@ -119,13 +127,18 @@ def build_canonical_stem(
 
 
 def _find_unique_dest(
-    target_dir: Path, date: str, token: str, digits: str, note: str
+    target_dir: Path,
+    date: str,
+    bank_token: str,
+    type_token: str,
+    digits: str,
+    note: str,
 ) -> Path:
     """Return a destination Path that doesn't collide with an existing
     file by appending `_1`, `_2`, ... inside the parens as needed."""
     n = 0
     while True:
-        stem = build_canonical_stem(date, token, digits, note, n)
+        stem = build_canonical_stem(date, bank_token, type_token, digits, note, n)
         candidate = target_dir / f"{stem}.csv"
         if not candidate.exists():
             return candidate
@@ -138,7 +151,7 @@ def ingest_downloaded(
     csv_sources: Path = CSV_SOURCES,
 ) -> Tuple[int, List[Tuple[Path, str]]]:
     """Move and rename matchable CSVs from `downloaded_dir` into
-    `csv_sources/<bank>/`. Returns (count_moved, errors)."""
+    `csv_sources/` (flat). Returns (count_moved, errors)."""
     if not downloaded_dir.is_dir():
         return 0, []
 
@@ -160,20 +173,26 @@ def ingest_downloaded(
         # `(...)_(...)` wrappers.
         canon = _CANONICAL_RE.fullmatch(stem)
         if canon:
-            date_part, raw_token, digits, existing_note = canon.groups()
-            from banks import resolve_account_type
-            canonical_type = resolve_account_type(raw_token)
-            if canonical_type is None:
-                errors.append((src, f"canonical filename has unknown type token '{raw_token}'"))
+            date_part, bank_tok, type_tok, digits, existing_note = canon.groups()
+            canonical_bank = resolve_bank(bank_tok)
+            if canonical_bank is None:
+                errors.append((src, f"canonical filename has unknown bank token '{bank_tok}'"))
                 continue
-            scoped = [r for r in rows
-                      if r.get("account_type", "").lower() == canonical_type.lower()]
+            canonical_type = resolve_account_type(type_tok)
+            if canonical_type is None:
+                errors.append((src, f"canonical filename has unknown type token '{type_tok}'"))
+                continue
+            scoped = [
+                r for r in rows
+                if r.get("bank", "").lower() == canonical_bank.lower()
+                and r.get("account_type", "").lower() == canonical_type.lower()
+            ]
             matches = find_matching_rows(digits, scoped)
             if len(matches) != 1:
                 errors.append((src,
                     f"canonical filename digits '{digits}' did not match a "
-                    f"single {canonical_type} account in accounts.ini "
-                    f"({len(matches)} matches)"))
+                    f"single {canonical_bank} {canonical_type} account in "
+                    f"accounts.ini ({len(matches)} matches)"))
                 continue
             row = matches[0]
             bank_key = bank_key_for(row, BANKS)
@@ -190,10 +209,9 @@ def ingest_downloaded(
                         f"format validation failed for "
                         f"{bank.bank_label} {bank.account_type_label}: {err}"))
                     continue
-            target_dir = csv_sources / bank.csv_dir
-            target_dir.mkdir(parents=True, exist_ok=True)
+            csv_sources.mkdir(parents=True, exist_ok=True)
             note = existing_note or ""
-            dest = _find_unique_dest(target_dir, date_part, raw_token, digits, note)
+            dest = _find_unique_dest(csv_sources, date_part, bank_tok, type_tok, digits, note)
             src.rename(dest)
             moved += 1
             print(f"  ingest (canonical): {src} → {dest}")
@@ -239,8 +257,8 @@ def ingest_downloaded(
                     f"{bank.bank_label} {bank.account_type_label}: {err}"))
                 continue
 
-        token = PREFERRED_TYPE_TOKEN.get(bank.account_type_label)
-        if not token:
+        type_token = PREFERRED_TYPE_TOKEN.get(bank.account_type_label)
+        if not type_token:
             errors.append((src,
                 f"no preferred token for account type "
                 f"{bank.account_type_label!r} in banks.py → "
@@ -249,9 +267,10 @@ def ingest_downloaded(
 
         date = datetime.fromtimestamp(src.stat().st_mtime).strftime("%Y%m%d")
         note = _extract_note(stem, matched_run)
-        target_dir = csv_sources / bank.csv_dir
-        target_dir.mkdir(parents=True, exist_ok=True)
-        dest = _find_unique_dest(target_dir, date, token, matched_run, note)
+        csv_sources.mkdir(parents=True, exist_ok=True)
+        dest = _find_unique_dest(
+            csv_sources, date, bank.bank_token, type_token, matched_run, note
+        )
         src.rename(dest)
         moved += 1
         print(f"  ingest: {src} → {dest}")

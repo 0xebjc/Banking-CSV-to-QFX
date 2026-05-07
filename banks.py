@@ -1,12 +1,12 @@
-"""Bank registry — maps a CLI key to its parser, FI metadata, and conventional
-csv_sources / qfx_converted_output subdirectory.
+"""Bank registry — maps a CLI key to its parser and FI metadata.
 
-Directory convention: csv_sources/<bank>/<prefix>_<type-token>_<digits>.csv
-                  →  qfx_converted_output/<bank>/<same-stem>.qfx
+Filename convention: csv_sources/YYYYMMDD_<bank>_<type>_<digits>[_(<note>)].csv
+                  →  qfx_converted_output/YYYYMMDD_<bank>_<type>_<digits>[_(<note>)].qfx
 
-A bank's directory is shared across its account types; the type token in
-each filename (`ca`/`sa`/`cc`/etc., see ACCOUNT_TYPE_ALIASES below) tells
-the converter which BANKS entry — and therefore which parser — applies.
+Both source and output directories are flat — the bank and account type
+both live in the filename as short tokens (`bofa`, `usaa`, `usbank` /
+`cc`, `ca`, `sa`, etc.), which together with the digits identify the
+matching BANKS entry and the parser to use.
 
 NOTE on parsers across account types of the same bank: do not assume
 different account types from the same bank share a CSV format. Each Bank
@@ -16,11 +16,9 @@ parser after manually verifying the CSV schemas match.
 
 To add a bank:
   1. Write parsers/<your_bank>.py exposing `parse(csv_path: Path) -> list[Transaction]`.
-  2. Add a Bank entry below with display name, parser, AccountInfo defaults, and csv_dir.
-  3. Add filename-token aliases for the account type in ACCOUNT_TYPE_ALIASES if
-     it's a type not already covered.
-  4. Create matching csv_sources/<csv_dir>/ and qfx_converted_output/<csv_dir>/
-     directories (each with a .gitkeep so the layout is preserved in git).
+  2. Add a Bank entry below with display name, parser, AccountInfo defaults, and bank_token.
+  3. Add a BANK_ALIASES entry below mapping the canonical bank label.
+  4. Add ACCOUNT_TYPE_ALIASES entries if the account type isn't already covered.
 
 FI ORG/FID values are sourced from public OFX directories (e.g. ofxhome.com).
 ABA routing numbers (BANKID) are public. These defaults are best-effort — what
@@ -172,7 +170,7 @@ class Bank:
     display_name: str
     parser: ParserFn
     defaults: AccountInfo
-    csv_dir: str             # subdirectory name under csv_sources/ and qfx_converted_output/
+    bank_token: str          # short bank token used in canonical filenames (e.g., bofa, usaa)
     bank_label: str          # matches the "Bank" column in accounts.ini
     account_type_label: str  # matches the "Account Type" column in accounts.ini
     validator: Optional[ValidatorFn] = None  # header-schema check; None = no validation
@@ -190,7 +188,7 @@ BANKS: dict[str, Bank] = {
             fid="6812",
             intu_bid="6812",
         ),
-        csv_dir="bofa",
+        bank_token="bofa",
         bank_label="Bank of America",
         account_type_label="Credit Card",
     ),
@@ -207,7 +205,7 @@ BANKS: dict[str, Bank] = {
             fid="24591",
             intu_bid="67811",
         ),
-        csv_dir="usaa",
+        bank_token="usaa",
         bank_label="USAA",
         account_type_label="Savings",
     ),
@@ -224,7 +222,7 @@ BANKS: dict[str, Bank] = {
             fid="24591",
             intu_bid="67811",
         ),
-        csv_dir="usaa",
+        bank_token="usaa",
         bank_label="USAA",
         account_type_label="Checking",
     ),
@@ -241,7 +239,7 @@ BANKS: dict[str, Bank] = {
             fid="1402",
             intu_bid="1402",
         ),
-        csv_dir="usbank",
+        bank_token="usbank",
         bank_label="USBank",
         account_type_label="Checking",
     ),

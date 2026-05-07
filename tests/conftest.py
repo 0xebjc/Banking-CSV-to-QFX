@@ -85,11 +85,10 @@ def workspace(tmp_path, monkeypatch):
     Files follow the <prefix>_<type-token>_<digits>.csv convention.
     """
     src = tmp_path / "csv_sources"
-    (src / "bofa").mkdir(parents=True)
-    (src / "usaa").mkdir(parents=True)
-    (src / "bofa/20260105_cc_1234.csv").write_text(BOFA_CSV)
-    (src / "usaa/20260205_sa_5678.csv").write_text(USAA_SAVINGS_CSV)
-    (src / "usaa/20260305_ca_9999.csv").write_text(USAA_CHECKING_CSV)
+    src.mkdir(parents=True)
+    (src / "20260105_bofa_cc_1234.csv").write_text(BOFA_CSV)
+    (src / "20260205_usaa_sa_5678.csv").write_text(USAA_SAVINGS_CSV)
+    (src / "20260305_usaa_ca_9999.csv").write_text(USAA_CHECKING_CSV)
     (tmp_path / "accounts.ini").write_text(ACCOUNTS_INI)
     monkeypatch.chdir(tmp_path)
     return tmp_path
@@ -100,7 +99,6 @@ def empty_workspace(tmp_path, monkeypatch):
     """Same shape as `workspace` but with NO accounts.ini and NO CSVs —
     used for "missing setup" error-path tests."""
     src = tmp_path / "csv_sources"
-    (src / "bofa").mkdir(parents=True)
-    (src / "usaa").mkdir(parents=True)
+    src.mkdir(parents=True)
     monkeypatch.chdir(tmp_path)
     return tmp_path

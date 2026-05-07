@@ -15,6 +15,12 @@ secrets.*
 logs/
 *.log
 
+# PyInstaller build artifacts — the .exe is a per-machine local build,
+# not committed. Use build.bat (Windows) or the build-exe.yml workflow.
+build/
+dist/
+*.exe
+
 # Allow .gitkeep placeholders, the accounts.ini template, and the
 # accounts.py source module through (the broad accounts.* rule above would
 # otherwise hide our own code).

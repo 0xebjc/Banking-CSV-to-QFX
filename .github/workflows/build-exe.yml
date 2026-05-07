@@ -1,0 +1,57 @@
+name: build-windows-exe
+
+# Builds the portable Windows .exe via PyInstaller on a hosted Windows
+# runner — handy when you don't have a Windows machine yourself.
+#
+# Triggers:
+#   - manual (workflow_dispatch from the Actions tab)
+#   - tag push of the form v*  (e.g., `git tag v1.0 && git push --tags`)
+#
+# After a successful run, the .exe is available as a workflow artifact
+# (Actions tab → run → "Artifacts") and, for tagged builds, attached
+# to the matching GitHub Release.
+
+on:
+  workflow_dispatch:
+  push:
+    tags: [ "v*" ]
+
+permissions:
+  contents: write   # needed only when attaching to a Release on tag push
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install build dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+
+      - name: Run tests before building
+        run: pytest -q
+
+      - name: Build .exe
+        run: python -m PyInstaller BankingCSVtoQFX.spec
+
+      - name: Upload .exe as workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BankingCSVtoQFX-windows
+          path: dist/BankingCSVtoQFX.exe
+          if-no-files-found: error
+
+      - name: Attach .exe to GitHub Release (tag push only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/BankingCSVtoQFX.exe

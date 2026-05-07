@@ -82,28 +82,28 @@ def test_extract_note(stem, matched, expected_note):
 
 def test_build_canonical_stem_with_note():
     assert (
-        build_canonical_stem("20260507", "cc", "1234", "April2026")
-        == "20260507_cc_1234_(April2026)"
+        build_canonical_stem("20260507", "bofa", "cc", "1234", "April2026")
+        == "20260507_bofa_cc_1234_(April2026)"
     )
 
 
 def test_build_canonical_stem_without_note():
-    assert build_canonical_stem("20260507", "cc", "1234", "") == "20260507_cc_1234"
+    assert build_canonical_stem("20260507", "bofa", "cc", "1234", "") == "20260507_bofa_cc_1234"
 
 
 def test_build_canonical_stem_collision_suffix_with_note():
     assert (
-        build_canonical_stem("20260507", "cc", "1234", "April2026", n=1)
-        == "20260507_cc_1234_(April2026_1)"
+        build_canonical_stem("20260507", "bofa", "cc", "1234", "April2026", n=1)
+        == "20260507_bofa_cc_1234_(April2026_1)"
     )
     assert (
-        build_canonical_stem("20260507", "cc", "1234", "April2026", n=5)
-        == "20260507_cc_1234_(April2026_5)"
+        build_canonical_stem("20260507", "bofa", "cc", "1234", "April2026", n=5)
+        == "20260507_bofa_cc_1234_(April2026_5)"
     )
 
 
 def test_build_canonical_stem_collision_suffix_without_note():
-    assert build_canonical_stem("20260507", "cc", "1234", "", n=1) == "20260507_cc_1234_(1)"
+    assert build_canonical_stem("20260507", "bofa", "cc", "1234", "", n=1) == "20260507_bofa_cc_1234_(1)"
 
 
 # ---------- filename → row matching ------------------------------------------
@@ -176,7 +176,7 @@ def test_ingest_renames_bofa_credit_card_file(ingest_workspace):
 
     assert moved == 1
     assert errors == []
-    dest = ingest_workspace / "csv_sources/bofa/20260507_cc_1234_(April2026).csv"
+    dest = ingest_workspace / "csv_sources/20260507_bofa_cc_1234_(April2026).csv"
     assert dest.is_file()
     assert not src.exists()  # source moved, not copied
 
@@ -189,7 +189,7 @@ def test_ingest_uses_file_mtime_for_date_prefix(ingest_workspace):
     rows = load_accounts(ingest_workspace / "accounts.ini")
     ingest_downloaded(rows)
 
-    assert (ingest_workspace / "csv_sources/bofa/20240319_cc_1234_(exp).csv").is_file()
+    assert (ingest_workspace / "csv_sources/20240319_bofa_cc_1234_(exp).csv").is_file()
 
 
 def test_ingest_collision_appends_numeric_suffix(ingest_workspace):
@@ -200,7 +200,7 @@ def test_ingest_collision_appends_numeric_suffix(ingest_workspace):
     _set_mtime(src1, 2026, 5, 7)
 
     # Pre-populate the destination so the first ingest sees a collision
-    target = ingest_workspace / "csv_sources/bofa/20260507_cc_1234_(April2026).csv"
+    target = ingest_workspace / "csv_sources/20260507_bofa_cc_1234_(April2026).csv"
     target.write_text("# pre-existing")
 
     rows = load_accounts(ingest_workspace / "accounts.ini")
@@ -209,13 +209,13 @@ def test_ingest_collision_appends_numeric_suffix(ingest_workspace):
     # Original target untouched
     assert target.read_text() == "# pre-existing"
     # Source moved with _1 suffix
-    assert (ingest_workspace / "csv_sources/bofa/20260507_cc_1234_(April2026_1).csv").is_file()
+    assert (ingest_workspace / "csv_sources/20260507_bofa_cc_1234_(April2026_1).csv").is_file()
     assert not src1.exists()
 
 
 def test_ingest_empty_note_collision_uses_bare_number(ingest_workspace):
     """Filename that's just digits → no note. Collision adds `(1)` etc."""
-    target = ingest_workspace / "csv_sources/bofa/20260507_cc_1234.csv"
+    target = ingest_workspace / "csv_sources/20260507_bofa_cc_1234.csv"
     target.write_text("# pre-existing")
 
     src = ingest_workspace / "downloaded/1234.csv"
@@ -225,7 +225,7 @@ def test_ingest_empty_note_collision_uses_bare_number(ingest_workspace):
     rows = load_accounts(ingest_workspace / "accounts.ini")
     ingest_downloaded(rows)
 
-    assert (ingest_workspace / "csv_sources/bofa/20260507_cc_1234_(1).csv").is_file()
+    assert (ingest_workspace / "csv_sources/20260507_bofa_cc_1234_(1).csv").is_file()
 
 
 def test_ingest_unmatched_file_logged_and_left_in_place(ingest_workspace):
@@ -263,8 +263,8 @@ def test_ingest_routes_usaa_savings_vs_checking_separately(ingest_workspace):
 
     assert moved == 2
     assert errors == []
-    assert (ingest_workspace / "csv_sources/usaa/20260507_sa_99988875678_(bk_download).csv").is_file()
-    assert (ingest_workspace / "csv_sources/usaa/20260507_ca_55544439999_(bk_download).csv").is_file()
+    assert (ingest_workspace / "csv_sources/20260507_usaa_sa_99988875678_(bk_download).csv").is_file()
+    assert (ingest_workspace / "csv_sources/20260507_usaa_ca_55544439999_(bk_download).csv").is_file()
 
 
 def test_ingest_handles_missing_downloaded_dir(ingest_workspace):
@@ -295,7 +295,7 @@ def test_ingest_uppercase_csv_extension(ingest_workspace):
     moved, errors = ingest_downloaded(rows)
     assert moved == 1
     # Output stem is canonical-cased; .csv is lowercase as we control it
-    assert (ingest_workspace / "csv_sources/bofa/20260507_cc_1234_(exp).csv").is_file()
+    assert (ingest_workspace / "csv_sources/20260507_bofa_cc_1234_(exp).csv").is_file()
 
 
 # ---------- batch integration ------------------------------------------------
@@ -316,8 +316,8 @@ def test_batch_ingests_then_converts(ingest_workspace):
 
     # Source moved
     assert not src.exists()
-    csv_dest = ingest_workspace / "csv_sources/bofa/20260507_cc_1234_(April2026).csv"
-    qfx_dest = ingest_workspace / "qfx_converted_output/bofa/20260507_cc_1234_(April2026).qfx"
+    csv_dest = ingest_workspace / "csv_sources/20260507_bofa_cc_1234_(April2026).csv"
+    qfx_dest = ingest_workspace / "qfx_converted_output/20260507_bofa_cc_1234_(April2026).qfx"
     assert csv_dest.is_file()
     assert qfx_dest.is_file()
 
@@ -388,7 +388,7 @@ def test_ingest_validates_each_file_independently(ingest_workspace):
     moved, errors = ingest_downloaded(rows)
 
     assert moved == 1
-    assert (ingest_workspace / "csv_sources/bofa/20260507_cc_1234_(Apr2026).csv").is_file()
+    assert (ingest_workspace / "csv_sources/20260507_bofa_cc_1234_(Apr2026).csv").is_file()
     assert not good.exists()
 
     assert len(errors) == 1
@@ -399,7 +399,7 @@ def test_f_mode_validates_format(workspace, tmp_path):
     """`-f` bypasses ingest, so the validator runs there as a safety net."""
     import convert
 
-    bad = tmp_path / "20260507_cc_1234.csv"
+    bad = tmp_path / "20260507_bofa_cc_1234.csv"
     bad.write_text(USAA_SAVINGS_CSV)  # filename says BofA Credit Card, body is USAA
 
     with pytest.raises(SystemExit) as e:
@@ -414,7 +414,7 @@ def test_ingest_recognizes_already_canonical_filename(ingest_workspace):
     moves a file back from csv_sources/) should be relocated to the
     correct bank dir AS-IS, not have the rename logic stack a new
     wrapper around the existing note."""
-    src = ingest_workspace / "downloaded/20260507_cc_1234_(April2026).csv"
+    src = ingest_workspace / "downloaded/20260507_bofa_cc_1234_(April2026).csv"
     src.write_text(BOFA_CSV)
 
     rows = load_accounts(ingest_workspace / "accounts.ini")
@@ -422,31 +422,31 @@ def test_ingest_recognizes_already_canonical_filename(ingest_workspace):
 
     assert moved == 1
     assert errors == []
-    dest = ingest_workspace / "csv_sources/bofa/20260507_cc_1234_(April2026).csv"
+    dest = ingest_workspace / "csv_sources/20260507_bofa_cc_1234_(April2026).csv"
     assert dest.is_file()
     assert not src.exists()
     # Crucially, the inner (note) is preserved verbatim — no nesting.
     assert "(April2026)" in dest.name
-    assert "20260507_cc__" not in dest.name
+    assert "20260507_bofa_cc__" not in dest.name
 
 
 def test_ingest_canonical_form_without_note(ingest_workspace):
     """No-note canonical name moves cleanly too."""
-    src = ingest_workspace / "downloaded/20260507_cc_1234.csv"
+    src = ingest_workspace / "downloaded/20260507_bofa_cc_1234.csv"
     src.write_text(BOFA_CSV)
     rows = load_accounts(ingest_workspace / "accounts.ini")
     moved, errors = ingest_downloaded(rows)
     assert moved == 1
-    assert (ingest_workspace / "csv_sources/bofa/20260507_cc_1234.csv").is_file()
+    assert (ingest_workspace / "csv_sources/20260507_bofa_cc_1234.csv").is_file()
 
 
 def test_ingest_canonical_form_collision_appends_suffix(ingest_workspace):
     """Existing destination with same canonical name → new file gets
     `_N` suffix appended to its existing note."""
-    target = ingest_workspace / "csv_sources/bofa/20260507_cc_1234_(April2026).csv"
+    target = ingest_workspace / "csv_sources/20260507_bofa_cc_1234_(April2026).csv"
     target.write_text("# pre-existing")
 
-    src = ingest_workspace / "downloaded/20260507_cc_1234_(April2026).csv"
+    src = ingest_workspace / "downloaded/20260507_bofa_cc_1234_(April2026).csv"
     src.write_text(BOFA_CSV)
 
     rows = load_accounts(ingest_workspace / "accounts.ini")
@@ -455,12 +455,12 @@ def test_ingest_canonical_form_collision_appends_suffix(ingest_workspace):
     # Original target untouched
     assert target.read_text() == "# pre-existing"
     # New file got `_1` suffix inside the parens
-    assert (ingest_workspace / "csv_sources/bofa/20260507_cc_1234_(April2026_1).csv").is_file()
+    assert (ingest_workspace / "csv_sources/20260507_bofa_cc_1234_(April2026_1).csv").is_file()
 
 
 def test_ingest_canonical_form_validates_format(ingest_workspace):
     """Even canonical-named files have their content validated."""
-    src = ingest_workspace / "downloaded/20260507_cc_1234_(forged).csv"
+    src = ingest_workspace / "downloaded/20260507_bofa_cc_1234_(forged).csv"
     src.write_text(USAA_SAVINGS_CSV)  # canonical BofA name, USAA body
 
     rows = load_accounts(ingest_workspace / "accounts.ini")
@@ -491,11 +491,11 @@ def test_ingest_never_renames_existing_csv_sources_files(ingest_workspace):
     are left exactly as they were."""
     import convert
 
-    pre = ingest_workspace / "csv_sources/bofa/20260105_cc_1234.csv"
+    pre = ingest_workspace / "csv_sources/20260105_bofa_cc_1234.csv"
     pre_mtime = pre.stat().st_mtime
     pre_size = pre.stat().st_size
 
-    new_src = ingest_workspace / "downloaded/20260507_cc_1234_(April2026).csv"
+    new_src = ingest_workspace / "downloaded/20260507_bofa_cc_1234_(April2026).csv"
     new_src.write_text(BOFA_CSV)
 
     convert.main([])
@@ -507,7 +507,7 @@ def test_ingest_never_renames_existing_csv_sources_files(ingest_workspace):
     assert pre.stat().st_size == pre_size
 
     # The new file landed alongside it under its own canonical name
-    assert (ingest_workspace / "csv_sources/bofa/20260507_cc_1234_(April2026).csv").is_file()
+    assert (ingest_workspace / "csv_sources/20260507_bofa_cc_1234_(April2026).csv").is_file()
 
 
 def test_batch_does_not_re_validate_csv_sources(workspace):
@@ -523,4 +523,4 @@ def test_batch_does_not_re_validate_csv_sources(workspace):
     import convert
     rc = convert.main([])
     assert rc == 0
-    assert (workspace / "qfx_converted_output/bofa/20260105_cc_1234.qfx").is_file()
+    assert (workspace / "qfx_converted_output/20260105_bofa_cc_1234.qfx").is_file()

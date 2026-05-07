@@ -1,56 +1,21 @@
-# csv_to_qfx accounts table — copy this file to accounts.ini and add a row
-# per account. accounts.ini is gitignored; this template is the only tracked
-# version, so editing the template directly will leak account numbers — don't.
+# Copy to accounts.ini and add a row per account. accounts.ini is gitignored.
 #
-# Quick start:
-#   1. cp accounts.ini.template accounts.ini
-#   2. Add one row per account (see format below).
-#   3. Drop bank CSV exports into csv_sources/<bank>/.
-#   4. Run `python convert.py` to batch-convert everything.
+# Format: 3 columns. Use commas, tabs, or 2+ spaces between columns.
+# Bank and Account Type are case-insensitive and accept aliases.
+# Account Number can include spaces / dashes / parens for readability.
 #
-# Format:
-#   - Three columns: Bank, Account Type, Account Number.
-#   - Lines starting with # or ; are ignored. Blank lines too.
+#   Bank,Account Type,Account Number
+#   Bank of America,Credit Card,4111 2222 3333 4444
+#   USAA,Savings,9988776655
+#   USAA,Checking,12345678
+#   USBank,Checking,1234567890
 #
-# Bank + Account Type values are case-insensitive and accept aliases
-# (defined in banks.py → BANK_ALIASES + ACCOUNT_TYPE_ALIASES). All of
-# these resolve to the same row:
-#   "Bank of America" / "BofA" / "BoA" / "BAC"
-#   "Credit Card"     / "credit-card" / "cc"
-#   "USAA"            / "USAA FSB"
-#   "Savings"         / "sa" / "savings-account"
-#   "Checking"        / "ca" / "checking-account"
-#
-# Account Number column accepts any non-digit characters for visual
-# readability — spaces, dashes, parens, etc. are stripped during parsing.
-# Filenames must still be digits-only (no spaces or dashes there).
-#   1234 5678 9012 3456   →  1234567890123456    (credit card)
-#   1234-5678-9012        →  123456789012        (with dashes)
-#   (123) 456-7890        →  1234567890
-#
-# Delimiter is auto-detected on the header line:
-#   - comma in header  → CSV         (e.g. `Bank,Account Type,Account Number`)
-#   - tab in header    → TSV         (header columns separated by tab characters)
-#   - else             → whitespace-aligned (split on 2+ spaces or tabs).
-#                        Multi-word values like "Bank of America" must be
-#                        quoted with `"..."` since single spaces don't delimit.
-#
-# Account-number matching:
-#   At conversion time, the program matches CLI arguments and filename
-#   trailing digits against the Account Number column dynamically:
-#     - Full equality always counts.
-#     - Right-aligned suffixes match at length 4 or more.
-#   So `-a 5678`, `-a 15678`, `-a 99988875678` all resolve to the same row
-#   when its Account Number ends in those digits. If two accounts end in
-#   the same suffix, the program reports both and asks for a longer
-#   suffix or the full Account Number.
-#
-# Filename convention:
-#   YYYYMMDD_<type-token>_<digits>[_(<note>)].csv
-#     20260507_cc_1234.csv
-#     20260507_credit-card_1234.csv         (full canonical token also works)
-#     20260507_ca_4567_(current).csv        (optional postfix preserved in output)
-#     20260507_sa_75678_(last-30-days).csv  (any 4+ digit suffix works)
-#   Type-token aliases live in banks.py → ACCOUNT_TYPE_ALIASES.
+# Aliases (see banks.py for the full list):
+#   Bank of America / BofA / BoA / BAC
+#   USAA / USAA FSB
+#   USBank / U.S. Bank / USB
+#   Credit Card / cc / credit-card
+#   Checking / ca / chk
+#   Savings / sa / sav
 #
 Bank,Account Type,Account Number
