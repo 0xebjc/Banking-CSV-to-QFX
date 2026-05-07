@@ -11,11 +11,15 @@ secrets.*
 *.secret
 *.secret.*
 
+# Run logs (contain CSV filenames and skip reasons)
+logs/
+*.log
+
 # Allow .gitkeep placeholders, the accounts.ini template, and the
 # accounts.py source module through (the broad accounts.* rule above would
 # otherwise hide our own code).
 !.gitkeep
-!csv_sources/accounts.ini.template
+!accounts.ini.template
 !accounts.py
 
 # Python

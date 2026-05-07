@@ -1,39 +1,118 @@
-"""Optional accounts.ini lookup — translates short identifiers to full account numbers.
+"""accounts.ini: source-of-truth lookup for account numbers and bank routing.
 
-The user keeps a (gitignored) csv_sources/accounts.ini whose rows look like:
+The file is a 3-column table:
 
-    Bank,Account Type,Account Number,Last 4 of Account Number
-    Bank of America,Credit Card,4111111111111234,1234
-    USAA,Savings,9988776655,6655
+    Bank, Account Type, Account Number
 
-When the CLI receives `-a 1234` (or `-f` extracts 1234 from the filename),
-resolve_acctid() finds the matching row scoped to (bank_label, account_type_label)
-and returns the full account number. Bare full-number matches are also accepted.
-If accounts.ini is missing, empty, or has no match, the original value is
-returned unchanged.
+Format auto-detection on the header line:
+  - Comma in header        → comma-separated (CSV)
+  - Else, tab in header    → tab-separated   (TSV)
+  - Else                   → whitespace-aligned (split on 2+ spaces or any tabs)
 
-Last-4 collisions inside the same bank+account_type are an error — the user
-must pass the full number to disambiguate.
+In whitespace mode, multi-word values (e.g. "Bank of America", "Credit
+Card") must be quoted with `"..."` since single spaces don't delimit
+fields.
+
+  Bank,Account Type,Account Number
+  USAA,Savings,99988875678
+
+  Bank<TAB>Account Type<TAB>Account Number
+  USAA<TAB>Savings<TAB>99988875678
+
+  Bank             Account Type     Account Number
+  USAA             Savings          99988875678
+  "Bank of America"  "Credit Card"  4111222233334444
+
+Lines starting with `#` or `;` and blank lines are ignored.
+
+Account-number matching:
+  A user-supplied identifier (CLI -a, or trailing digits from a
+  filename) is matched dynamically against the Account Number column:
+
+    - Exact full-equality is always accepted.
+    - Right-aligned suffix matching is accepted at length ≥ 4.
+    - Anything shorter than 4 digits is rejected unless it equals a
+      full Account Number exactly.
+
+  No fuzzy / middle / left-aligned matching — only true suffix or
+  full equality.
+
+Collisions are runtime-only: if two accounts both end in the provided
+suffix, the program reports both numbers and asks for a longer suffix
+or the full Account Number. There is no per-row override, no shortcut
+column, no `# shortcut_length` directive — the user just types more
+digits when they hit a collision.
 """
 
 from __future__ import annotations
 
 import csv
+import re
 from io import StringIO
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, List, Optional
+
+from banks import resolve_account_type, resolve_bank
 
 
-DEFAULT_PATH = Path("csv_sources/accounts.ini")
+DEFAULT_PATH = Path("accounts.ini")
+MIN_SUFFIX_LEN = 4
+_NON_DIGIT_RE = re.compile(r"\D")
 
 _HEADER_ALIASES = {
     "bank": "bank",
     "account type": "account_type",
     "account number": "account_number",
-    "last 4 of account number": "last_4",
-    "last 4": "last_4",
-    "last4": "last_4",
 }
+_WS_SPLIT_RE = re.compile(r"\s{2,}|\t+")
+_QUOTED_RE = re.compile(r'^([\"\'])(.*)\1$')
+
+
+def _strip_quotes(s: str) -> str:
+    """Strip a single layer of matched ASCII quotes (for whitespace mode)."""
+    s = s.strip()
+    m = _QUOTED_RE.match(s)
+    return m.group(2) if m else s
+
+
+def _detect_delimiter(header_line: str) -> Optional[str]:
+    """Return ',' if the header has commas, '\\t' if it has tabs, else None
+    (signalling whitespace-aligned mode where 2+ spaces delimit)."""
+    if "," in header_line:
+        return ","
+    if "\t" in header_line:
+        return "\t"
+    return None
+
+
+def _split_whitespace_row(line: str) -> list[str]:
+    """Split a whitespace-aligned row on 2+ consecutive spaces or any tabs.
+    Quoted values keep their interior whitespace; quotes are stripped after."""
+    fields: list[str] = []
+    i = 0
+    s = line.strip()
+    while i < len(s):
+        # skip a delimiter (2+ spaces or any tab run)
+        m = re.match(r"\s{2,}|\t+", s[i:])
+        if m:
+            i += m.end()
+            continue
+        # quoted field
+        if s[i] in ('"', "'"):
+            quote = s[i]
+            j = s.find(quote, i + 1)
+            if j == -1:
+                fields.append(s[i + 1:])
+                break
+            fields.append(s[i + 1:j])
+            i = j + 1
+            continue
+        # bare field — read until next 2+ whitespace or tab or end
+        m = re.search(r"\s{2,}|\t+|$", s[i:])
+        end = i + (m.start() if m else len(s) - i)
+        fields.append(s[i:end])
+        i = end
+    return fields
 
 
 def _normalize_header(name: str) -> str:
@@ -41,7 +120,8 @@ def _normalize_header(name: str) -> str:
     return _HEADER_ALIASES.get(key, key)
 
 
-def load_accounts(path: Path = DEFAULT_PATH) -> List[dict]:
+def load_accounts(path: Path = DEFAULT_PATH) -> List[Dict[str, str]]:
+    """Parse accounts.ini. Returns [] if the file is missing or empty."""
     if not path.is_file():
         return []
 
@@ -56,65 +136,90 @@ def load_accounts(path: Path = DEFAULT_PATH) -> List[dict]:
     if not cleaned:
         return []
 
-    reader = csv.reader(StringIO("".join(cleaned)))
-    raw_header = next(reader, None)
-    if not raw_header:
+    delimiter = _detect_delimiter(cleaned[0])
+    if delimiter is not None:
+        reader = csv.reader(StringIO("".join(cleaned)), delimiter=delimiter)
+        rows_raw = list(reader)
+    else:
+        rows_raw = [_split_whitespace_row(ln) for ln in cleaned]
+
+    if not rows_raw:
         return []
+
+    raw_header = rows_raw[0]
     header = [_normalize_header(c) for c in raw_header]
 
     rows: list[dict] = []
-    for raw in reader:
-        if not raw or all(not c.strip() for c in raw):
+    for raw in rows_raw[1:]:
+        if not raw or all(not (c or "").strip() for c in raw):
             continue
-        row = {h: (raw[i].strip() if i < len(raw) else "") for i, h in enumerate(header)}
-        if not row.get("account_number"):
+        row = {
+            h: _strip_quotes((raw[i] if i < len(raw) else "").strip())
+            for i, h in enumerate(header)
+        }
+        # Strip non-digit characters from the Account Number — users may
+        # write `1234 5678 9012 3456` or `1234-5678-9012` for readability.
+        # Filenames remain digits-only.
+        raw_acct = row.get("account_number", "")
+        row["account_number"] = _NON_DIGIT_RE.sub("", raw_acct)
+        if not row["account_number"]:
             continue
-        if not row.get("last_4"):
-            row["last_4"] = row["account_number"][-4:]
+        # Canonicalize Bank + Account Type via the alias tables in banks.py
+        # so abbreviated/lowercased values ("BofA", "credit-card") match.
+        canonical_bank = resolve_bank(row.get("bank", ""))
+        if canonical_bank:
+            row["bank"] = canonical_bank
+        canonical_type = resolve_account_type(row.get("account_type", ""))
+        if canonical_type:
+            row["account_type"] = canonical_type
         rows.append(row)
     return rows
 
 
-def resolve_acctid(
-    provided: str,
-    bank_label: str,
-    account_type_label: str,
-    accounts_path: Path = DEFAULT_PATH,
-    rows: Optional[List[dict]] = None,
-) -> str:
-    """Translate `provided` (could be a full number or a last-4) into a full
-    account number using the entries in accounts.ini.
+def find_matching_rows(
+    provided: str, rows: List[Dict[str, str]]
+) -> List[Dict[str, str]]:
+    """Match `provided` against the Account Number column. Returns the
+    list of matching rows (zero, one, or many).
 
-    Returns `provided` unchanged when accounts.ini is absent or has no match.
-    Raises SystemExit on last-4 collisions inside the same bank+account_type.
+    Match rules:
+      - Exact full equality always counts.
+      - Suffix match (provided is the right-aligned tail of an Account
+        Number) counts when len(provided) ≥ 4.
+      - Anything below 4 digits only matches via exact full equality.
+      - `provided` must be all digits; any non-digit input returns [].
+
+    No fuzzy, middle-align, or left-align matching.
     """
-    if rows is None:
-        rows = load_accounts(accounts_path)
-    if not rows:
-        return provided
+    if not provided or not provided.isdigit():
+        return []
+    if len(provided) < MIN_SUFFIX_LEN:
+        # Below the suffix floor: only exact full match counts.
+        return [r for r in rows if r.get("account_number") == provided]
+    return [r for r in rows if r.get("account_number", "").endswith(provided)]
 
-    bank_l = bank_label.strip().lower()
-    type_l = account_type_label.strip().lower()
-    matching = [
+
+def bank_key_for(row: Dict[str, str], banks) -> Optional[str]:
+    """Return the BANKS registry key whose labels match this account row,
+    or None if no registered bank matches."""
+    bank = row.get("bank", "").strip().lower()
+    acct_type = row.get("account_type", "").strip().lower()
+    for key, b in banks.items():
+        if (
+            b.bank_label.strip().lower() == bank
+            and b.account_type_label.strip().lower() == acct_type
+        ):
+            return key
+    return None
+
+
+def filter_rows_for_bank(
+    rows: List[Dict[str, str]], bank_label: str, account_type_label: str
+) -> List[Dict[str, str]]:
+    bl = bank_label.strip().lower()
+    at = account_type_label.strip().lower()
+    return [
         r for r in rows
-        if r.get("bank", "").strip().lower() == bank_l
-        and r.get("account_type", "").strip().lower() == type_l
+        if r.get("bank", "").strip().lower() == bl
+        and r.get("account_type", "").strip().lower() == at
     ]
-    if not matching:
-        return provided
-
-    full_hits = [r for r in matching if r.get("account_number") == provided]
-    if full_hits:
-        return full_hits[0]["account_number"]
-
-    last4_hits = [r for r in matching if r.get("last_4") == provided]
-    if len(last4_hits) > 1:
-        nums = ", ".join(r["account_number"] for r in last4_hits)
-        raise SystemExit(
-            f"accounts.ini: '{provided}' matches multiple {bank_label} {account_type_label} "
-            f"accounts ({nums}). Pass the full account number with -a to disambiguate."
-        )
-    if len(last4_hits) == 1:
-        return last4_hits[0]["account_number"]
-
-    return provided

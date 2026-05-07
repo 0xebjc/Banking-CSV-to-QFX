@@ -1,4 +1,11 @@
-"""USAA CSV parser — handles both checking and savings (identical CSV schema).
+"""USAA CSV parser — currently shared by checking and savings.
+
+Both account types' BANKS entries point at this `parse` function because we
+manually verified that USAA exports the IDENTICAL CSV schema for both. Do
+NOT extrapolate this to other banks or to other USAA account types: when a
+new account type is added (USAA credit card, USAA brokerage, etc.), default
+to writing a new parser file and verifying the format against a real export
+before pointing at this one.
 
 CSV columns: Date, Description, Original Description, Category, Amount, Status
 - Date is YYYY-MM-DD.
@@ -12,13 +19,57 @@ CSV columns: Date, Description, Original Description, Category, Amount, Status
 from __future__ import annotations
 
 import csv
+import re
 from collections import defaultdict
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import List
+from typing import List, Optional
 
 from ofx import Transaction, stable_fitid
+
+
+# Matches "CHECK # 0000001234", "CHECK#1234", "Check # 0009876" etc.
+# Group 1 captures the digits with any leading zeros stripped.
+_CHECK_NUM_RE = re.compile(r"CHECK\s*#\s*0*(\d+)", re.IGNORECASE)
+
+
+def _extract_check_num(category: str, description: str, original: str) -> str:
+    """If any of the row's descriptive fields contains a check number,
+    return it (without leading zeros). Empty string when no check number
+    is recognisable."""
+    for field in (original, description, category):
+        if not field:
+            continue
+        m = _CHECK_NUM_RE.search(field)
+        if m:
+            return m.group(1)
+    return ""
+
+
+EXPECTED_HEADERS = [
+    "Date", "Description", "Original Description",
+    "Category", "Amount", "Status",
+]
+
+
+def validate(csv_path: Path) -> Optional[str]:
+    """Header-schema validator. See parsers/bofa_credit.py for rationale."""
+    try:
+        with csv_path.open(encoding="utf-8-sig", newline="") as f:
+            reader = csv.reader(f)
+            header = next(reader, None)
+    except (OSError, csv.Error, UnicodeDecodeError) as e:
+        return f"could not read file as CSV: {e}"
+    if header is None:
+        return "file is empty (no header)"
+    actual = [c.strip() for c in header]
+    if [c.lower() for c in actual] != [c.lower() for c in EXPECTED_HEADERS]:
+        return (
+            f"unexpected CSV header — got {actual}, "
+            f"expected {EXPECTED_HEADERS}"
+        )
+    return None
 
 
 def _trntype(category: str, description: str, original: str, amount: Decimal) -> str:
@@ -80,6 +131,9 @@ def parse(csv_path: Path) -> List[Transaction]:
                 fitid_parts.append(f"#{seq}")
             fitid = stable_fitid(*fitid_parts)
 
+            trntype = _trntype(category, description, original, amount)
+            check_num = _extract_check_num(category, description, original) if trntype == "CHECK" else ""
+
             out.append(
                 Transaction(
                     date_posted=dt,
@@ -87,7 +141,8 @@ def parse(csv_path: Path) -> List[Transaction]:
                     fitid=fitid,
                     name=description or original,
                     memo=original if original and original != description else "",
-                    trntype=_trntype(category, description, original, amount),
+                    trntype=trntype,
+                    check_num=check_num,
                 )
             )
     if skipped:

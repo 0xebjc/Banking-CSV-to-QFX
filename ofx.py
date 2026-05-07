@@ -20,7 +20,8 @@ class Transaction:
     fitid: str
     name: str
     memo: str = ""
-    trntype: str = ""  # if blank, derived from amount sign
+    trntype: str = ""        # if blank, derived from amount sign
+    check_num: str = ""      # CHECKNUM tag — only for TRNTYPE=CHECK rows
 
     def resolved_trntype(self) -> str:
         if self.trntype:
@@ -52,6 +53,13 @@ def _truncate(s: str, n: int) -> str:
 
 
 def _fmt_dt(dt: datetime) -> str:
+    # OFX 1.0.2 posted-date timestamps semantically just need the date;
+    # the time portion is a placeholder. Banks commonly use noon
+    # (120000) which avoids any near-midnight timezone roll-over confusion
+    # and matches the conventions seen in real bank QFX exports. If the
+    # caller passed an explicit time other than midnight, preserve it.
+    if dt.hour == 0 and dt.minute == 0 and dt.second == 0:
+        return dt.strftime("%Y%m%d") + "120000"
     return dt.strftime("%Y%m%d%H%M%S")
 
 
@@ -146,6 +154,8 @@ def write_qfx(
         a(f"<DTPOSTED>{_fmt_dt(t.date_posted)}")
         a(f"<TRNAMT>{_fmt_amt(t.amount)}")
         a(f"<FITID>{_ascii(t.fitid)}")
+        if t.check_num:
+            a(f"<CHECKNUM>{_ascii(t.check_num)}")
         a(f"<NAME>{_truncate(_ascii(t.name), NAME_MAX)}")
         if t.memo:
             a(f"<MEMO>{_ascii(t.memo)}")
