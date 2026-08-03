@@ -1,7 +1,9 @@
 """Integration tests for convert.py CLI.
 
-Covers all three modes (batch / -a / -f), filename-token convention,
-strict matching, and the continue-on-error log file behavior."""
+Covers all three modes (batch / --rebuild / -f), filename-token
+convention, strict matching, the root-folder drop-and-convert flow
+(QFX backup sweep, archive-on-success), legacy-layout migration, and
+the continue-on-error log file behavior."""
 
 from __future__ import annotations
 
@@ -10,7 +12,10 @@ from pathlib import Path
 import pytest
 
 import convert
-from conftest import BOFA_CSV
+from conftest import BOFA_CSV, USAA_SAVINGS_CSV
+
+ARCHIVE = Path("1_downloaded_bank_files")
+BACKUP = Path("2_qfx_backup_files")
 
 
 # --- happy paths -------------------------------------------------------------
@@ -24,12 +29,26 @@ def test_list_banks_exits_zero(workspace, capsys):
     assert "usaa-checking" in out
 
 
-def test_batch_writes_mirrored_outputs(workspace):
+def test_batch_writes_qfx_to_root(workspace):
     rc = convert.main([])
     assert rc == 0
-    assert (workspace / "qfx_converted_output/20260105_bofa_cc_1234.qfx").is_file()
-    assert (workspace / "qfx_converted_output/20260205_usaa_sa_5678.qfx").is_file()
-    assert (workspace / "qfx_converted_output/20260305_usaa_ca_9999.qfx").is_file()
+    assert (workspace / "20260105_bofa_cc_1234.qfx").is_file()
+    assert (workspace / "20260205_usaa_sa_5678.qfx").is_file()
+    assert (workspace / "20260305_usaa_ca_9999.qfx").is_file()
+
+
+def test_batch_archives_sources_on_success(workspace):
+    """A file leaves the root iff its QFX exists — sources move into the
+    archive under their (already canonical) names."""
+    rc = convert.main([])
+    assert rc == 0
+    for name in (
+        "20260105_bofa_cc_1234.csv",
+        "20260205_usaa_sa_5678.csv",
+        "20260305_usaa_ca_9999.csv",
+    ):
+        assert (workspace / ARCHIVE / name).is_file()
+        assert not (workspace / name).exists()
 
 
 def test_batch_writes_no_log_file_on_success(workspace):
@@ -39,8 +58,153 @@ def test_batch_writes_no_log_file_on_success(workspace):
     assert not logs.exists()
 
 
+def test_batch_creates_dirs_on_demand(workspace):
+    """No setup run needed: the archive/backup dirs don't exist until a
+    run actually has something to put in them."""
+    assert not (workspace / ARCHIVE).exists()
+    convert.main([])
+    assert (workspace / ARCHIVE).is_dir()
+    # Nothing was backed up, so the backup dir was never created.
+    assert not (workspace / BACKUP).exists()
+
+
+# --- QFX backup sweep --------------------------------------------------------
+
+def test_batch_moves_previous_qfx_to_backup(workspace):
+    """Pre-existing root .qfx files are swept into 2_qfx_backup_files/
+    at the start of each run — never deleted, never left to mix with
+    the fresh outputs."""
+    stale = workspace / "20250101_bofa_cc_1234.qfx"
+    stale.write_text("OLD RUN OUTPUT")
+
+    rc = convert.main([])
+    assert rc == 0
+    assert not stale.exists()
+    moved = workspace / BACKUP / "20250101_bofa_cc_1234.qfx"
+    assert moved.is_file()
+    assert moved.read_text() == "OLD RUN OUTPUT"
+
+
+def test_backup_collision_appends_suffix(workspace):
+    """Backing up a QFX whose name already exists in the backup folder
+    appends _1, _2, ... instead of overwriting."""
+    (workspace / BACKUP).mkdir()
+    (workspace / BACKUP / "20250101_bofa_cc_1234.qfx").write_text("FIRST")
+    (workspace / "20250101_bofa_cc_1234.qfx").write_text("SECOND")
+
+    convert.main([])
+    assert (workspace / BACKUP / "20250101_bofa_cc_1234.qfx").read_text() == "FIRST"
+    assert (workspace / BACKUP / "20250101_bofa_cc_1234_1.qfx").read_text() == "SECOND"
+
+
+def test_accidental_rerun_loses_nothing(workspace):
+    """Run twice in a row: the second (accidental) run just sweeps the
+    fresh QFX into the backup folder. Every CSV survives in the archive
+    and every QFX survives in the backup — nothing is deleted."""
+    convert.main([])
+    first_qfx = sorted(p.name for p in workspace.glob("*.qfx"))
+    rc = convert.main([])
+    assert rc == 0
+    assert sorted(p.name for p in (workspace / BACKUP).glob("*.qfx")) == first_qfx
+    assert len(list((workspace / ARCHIVE).glob("*.csv"))) == 3
+
+
+# --- legacy layout migration -------------------------------------------------
+
+def test_migrates_legacy_layout(workspace):
+    """Old csv_sources/ archives move (unconverted) into the new archive;
+    old downloaded/ files move to the root and convert this run; old
+    qfx_converted_output/ files move into the backup folder. The legacy
+    dirs are removed."""
+    legacy_src = workspace / "csv_sources"
+    legacy_src.mkdir()
+    (legacy_src / "20250601_bofa_cc_1234.csv").write_text(BOFA_CSV)
+    (legacy_src / ".gitkeep").write_text("")
+
+    legacy_dl = workspace / "downloaded"
+    legacy_dl.mkdir()
+    (legacy_dl / "April2026_1234.csv").write_text(BOFA_CSV)
+
+    legacy_out = workspace / "qfx_converted_output"
+    legacy_out.mkdir()
+    (legacy_out / "20250601_bofa_cc_1234.qfx").write_text("OLD")
+
+    rc = convert.main([])
+    assert rc == 0
+
+    # csv_sources archive migrated as-is, NOT reconverted
+    assert (workspace / ARCHIVE / "20250601_bofa_cc_1234.csv").is_file()
+    assert not (workspace / "20250601_bofa_cc_1234.qfx").exists()
+    # downloaded/ leftover was processed like a fresh drop
+    assert list((workspace / ARCHIVE).glob("*_(April2026).csv"))
+    assert list(workspace.glob("*_(April2026).qfx"))
+    # old outputs are in the backup folder
+    assert (workspace / BACKUP / "20250601_bofa_cc_1234.qfx").read_text() == "OLD"
+    # legacy dirs gone (including the .gitkeep)
+    assert not legacy_src.exists()
+    assert not legacy_dl.exists()
+    assert not legacy_out.exists()
+
+
+# --- archive is permanent and not reconverted --------------------------------
+
+def test_batch_does_not_reconvert_archive(workspace):
+    """Normal batch runs only convert fresh drops — the archive is left
+    alone, so the root only ever gains this run's results."""
+    convert.main([])
+    # Sweep the outputs away and run again with nothing new dropped.
+    rc = convert.main([])
+    assert rc == 0
+    assert list(workspace.glob("*.qfx")) == []
+
+
+def test_batch_never_touches_archived_files(workspace):
+    """Contract: once a file is in the archive, nothing renames or
+    modifies it."""
+    convert.main([])
+    arch = workspace / ARCHIVE
+    before = {p.name: p.stat().st_mtime for p in arch.glob("*.csv")}
+    convert.main([])
+    after = {p.name: p.stat().st_mtime for p in arch.glob("*.csv")}
+    assert before == after
+
+
+# --- rebuild -----------------------------------------------------------------
+
+def test_rebuild_regenerates_all_qfx(workspace):
+    """--rebuild regenerates a root QFX for every archived CSV."""
+    convert.main([])
+    for p in workspace.glob("*.qfx"):
+        p.unlink()
+    rc = convert.main(["--rebuild"])
+    assert rc == 0
+    names = sorted(p.name for p in workspace.glob("*.qfx"))
+    assert names == [
+        "20260105_bofa_cc_1234.qfx",
+        "20260205_usaa_sa_5678.qfx",
+        "20260305_usaa_ca_9999.qfx",
+    ]
+
+
+def test_fitid_stable_between_batch_and_rebuild(workspace):
+    """Conversion is deterministic: a --rebuild from the archive
+    reproduces the same FITIDs the original batch produced."""
+    convert.main([])
+    first = (workspace / "20260205_usaa_sa_5678.qfx").read_text()
+    rc = convert.main(["--rebuild"])
+    assert rc == 0
+    second = (workspace / "20260205_usaa_sa_5678.qfx").read_text()
+    assert _fitids(first) == _fitids(second)
+
+
+def _fitids(qfx: str) -> list[str]:
+    return [ln[len("<FITID>"):] for ln in qfx.splitlines() if ln.startswith("<FITID>")]
+
+
+# --- single-file mode --------------------------------------------------------
+
 def test_f_writes_output_next_to_input(workspace, tmp_path):
-    """A CSV outside csv_sources/ writes its .qfx next to itself."""
+    """A CSV outside the app folder writes its .qfx next to itself."""
     src = tmp_path / "elsewhere"
     src.mkdir()
     csv = src / "20260507_bofa_cc_1234.csv"
@@ -62,7 +226,9 @@ def test_f_filename_full_account_number_works(workspace, tmp_path):
 
 def test_f_canonical_token_works(workspace, tmp_path):
     """Full canonical token (`credit-card`) and short alias (`cc`) both resolve."""
-    csv = tmp_path / "20260507_bofa_credit-card_1234.csv"
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    csv = sub / "20260507_bofa_credit-card_1234.csv"
     csv.write_text(BOFA_CSV)
     rc = convert.main(["-f", str(csv)])
     assert rc == 0
@@ -70,26 +236,32 @@ def test_f_canonical_token_works(workspace, tmp_path):
 
 def test_f_postfix_note_preserved_in_output(workspace, tmp_path):
     """Optional `_(<note>)` postfix flows through to the output filename."""
-    csv = tmp_path / "20260507_bofa_cc_1234_(current).csv"
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    csv = sub / "20260507_bofa_cc_1234_(current).csv"
     csv.write_text(BOFA_CSV)
     rc = convert.main(["-f", str(csv)])
     assert rc == 0
-    assert (tmp_path / "20260507_bofa_cc_1234_(current).qfx").is_file()
+    assert (sub / "20260507_bofa_cc_1234_(current).qfx").is_file()
 
 
 def test_f_postfix_with_arbitrary_text(workspace, tmp_path):
     """Note can contain hyphens/spaces/anything except `)`."""
-    csv = tmp_path / "20260507_bofa_cc_1234_(30-60-days-back).csv"
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    csv = sub / "20260507_bofa_cc_1234_(30-60-days-back).csv"
     csv.write_text(BOFA_CSV)
     rc = convert.main(["-f", str(csv)])
     assert rc == 0
-    assert (tmp_path / "20260507_bofa_cc_1234_(30-60-days-back).qfx").is_file()
+    assert (sub / "20260507_bofa_cc_1234_(30-60-days-back).qfx").is_file()
 
 
 def test_f_filename_without_date_prefix_rejected(workspace, tmp_path):
-    """The convention requires an 8-digit date prefix. Files without one
-    must be rejected, even if they otherwise look like the right shape."""
-    csv = tmp_path / "currentTransaction_cc_1234.csv"
+    """-f requires the strict convention: files without the 8-digit date
+    prefix are rejected."""
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    csv = sub / "currentTransaction_cc_1234.csv"
     csv.write_text(BOFA_CSV)
     with pytest.raises(SystemExit) as e:
         convert.main(["-f", str(csv)])
@@ -98,32 +270,21 @@ def test_f_filename_without_date_prefix_rejected(workspace, tmp_path):
 
 def test_f_filename_with_short_date_prefix_rejected(workspace, tmp_path):
     """7-digit or 9-digit prefixes are rejected — only exactly 8."""
-    csv = tmp_path / "2026057_cc_1234.csv"  # 7 digits
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    csv = sub / "2026057_cc_1234.csv"  # 7 digits
     csv.write_text(BOFA_CSV)
     with pytest.raises(SystemExit) as e:
         convert.main(["-f", str(csv)])
     assert "YYYYMMDD" in str(e.value) or "8-digit date" in str(e.value)
 
 
-def test_batch_overwrites_existing_qfx(workspace):
-    """If a target .qfx already exists from a previous run, batch
-    re-processes the source CSV and overwrites the file. No skip-if-
-    exists logic — re-running is always idempotent and refreshes the
-    output."""
-    target = workspace / "qfx_converted_output/20260105_bofa_cc_1234.qfx"
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text("STALE PLACEHOLDER — should get overwritten")
-
-    rc = convert.main([])
-    assert rc == 0
-    new = target.read_text()
-    assert "STALE PLACEHOLDER" not in new
-    assert new.startswith("OFXHEADER:100")
-
-
 def test_f_overwrites_existing_qfx(workspace, tmp_path):
-    """Same overwrite contract for -f mode."""
-    src = tmp_path / "20260507_bofa_cc_1234.csv"
+    """-f mode overwrites a stale output in place (no backup sweep —
+    that's a batch-mode behavior)."""
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    src = sub / "20260507_bofa_cc_1234.csv"
     src.write_text(BOFA_CSV)
     out = src.with_suffix(".qfx")
     out.write_text("STALE PLACEHOLDER")
@@ -134,56 +295,50 @@ def test_f_overwrites_existing_qfx(workspace, tmp_path):
     assert out.read_text().startswith("OFXHEADER:100")
 
 
-def test_fitid_stable_across_reruns(workspace):
-    convert.main([])
-    first = (workspace / "qfx_converted_output/20260205_usaa_sa_5678.qfx").read_text()
-    convert.main([])
-    second = (workspace / "qfx_converted_output/20260205_usaa_sa_5678.qfx").read_text()
-    assert _fitids(first) == _fitids(second)
-
-
-def _fitids(qfx: str) -> list[str]:
-    return [ln[len("<FITID>"):] for ln in qfx.splitlines() if ln.startswith("<FITID>")]
-
-
 # --- continue-on-error: batch mode logs and skips ----------------------------
 
-def test_batch_logs_and_continues_on_bad_filename(workspace):
-    """A file with no type token is logged + skipped; siblings still convert."""
-    bad = workspace / "csv_sources/no_token_or_digits.csv"
-    bad.write_text((workspace / "csv_sources/20260205_usaa_sa_5678.csv").read_text())
+def test_batch_logs_and_continues_on_unmatchable_file(workspace):
+    """A dropped file with no digits is logged + skipped and stays in
+    the root; siblings still convert."""
+    bad = workspace / "no_token_or_digits.csv"
+    bad.write_text(USAA_SAVINGS_CSV)
     rc = convert.main([])
     assert rc == 1
     # Good files still converted
-    assert (workspace / "qfx_converted_output/20260105_bofa_cc_1234.qfx").is_file()
-    assert (workspace / "qfx_converted_output/20260205_usaa_sa_5678.qfx").is_file()
+    assert (workspace / "20260105_bofa_cc_1234.qfx").is_file()
+    assert (workspace / "20260205_usaa_sa_5678.qfx").is_file()
+    # Failed file stays put for the user to fix
+    assert bad.is_file()
     # Log file written
     logs = list((workspace / "logs").glob("*_run_errors.log"))
     assert len(logs) == 1
     text = logs[0].read_text()
     assert "no_token_or_digits.csv" in text
-    assert "type token" in text or "convention" in text
+    assert "no digit sequence" in text
 
 
 def test_batch_logs_unknown_token(workspace):
-    """An unrecognised type token (`bogus`) is logged + skipped."""
-    bad = workspace / "csv_sources/20260507_usaa_bogus_5678.csv"
-    bad.write_text((workspace / "csv_sources/20260205_usaa_sa_5678.csv").read_text())
+    """A canonical-shaped name with an unrecognised type token (`bogus`)
+    is logged + skipped."""
+    bad = workspace / "20260507_usaa_bogus_5678.csv"
+    bad.write_text(USAA_SAVINGS_CSV)
     rc = convert.main([])
     assert rc == 1
+    assert bad.is_file()
     logs = list((workspace / "logs").glob("*_run_errors.log"))
     assert len(logs) == 1
     assert "bogus" in logs[0].read_text()
 
 
 def test_batch_logs_unregistered_bank_type_combo(workspace):
-    """A filename whose bank/type combination isn't registered in BANKS
-    (e.g. `usaa_cc` — there's no USAA Credit Card account type) is
-    logged + skipped; everything else converts."""
-    bad = workspace / "csv_sources/20260507_usaa_cc_1234.csv"
+    """A filename whose bank/type combination has no accounts.ini row
+    (e.g. `usaa_cc` — there's no USAA Credit Card account) is logged +
+    skipped; everything else converts."""
+    bad = workspace / "20260507_usaa_cc_1234.csv"
     bad.write_text(BOFA_CSV)
     rc = convert.main([])
     assert rc == 1
+    assert bad.is_file()
     logs = list((workspace / "logs").glob("*_run_errors.log"))
     assert len(logs) == 1
     text = logs[0].read_text()
@@ -192,8 +347,8 @@ def test_batch_logs_unregistered_bank_type_combo(workspace):
 
 def test_batch_logs_account_not_in_ini(workspace):
     """Filename digits don't match any accounts.ini row → logged + skipped."""
-    bad = workspace / "csv_sources/20260507_usaa_sa_99999.csv"
-    bad.write_text((workspace / "csv_sources/20260205_usaa_sa_5678.csv").read_text())
+    bad = workspace / "20260507_usaa_sa_99999.csv"
+    bad.write_text(USAA_SAVINGS_CSV)
     rc = convert.main([])
     assert rc == 1
     logs = list((workspace / "logs").glob("*_run_errors.log"))
@@ -203,18 +358,36 @@ def test_batch_logs_account_not_in_ini(workspace):
 
 def test_batch_summary_message_to_stdout(workspace, capsys):
     """User asked for the summary on stdout (informational), not stderr."""
-    bad = workspace / "csv_sources/20260507_usaa_bogus_5678.csv"
-    bad.write_text((workspace / "csv_sources/20260205_usaa_sa_5678.csv").read_text())
+    bad = workspace / "20260507_usaa_bogus_5678.csv"
+    bad.write_text(USAA_SAVINGS_CSV)
     convert.main([])
     captured = capsys.readouterr()
     assert "did not convert" in captured.out
     assert "_run_errors.log" in captured.out
 
 
+def test_batch_file_with_no_transactions_stays_in_root(workspace):
+    """A file that passes matching + header validation but produces no
+    transactions is NOT archived — it stays in the root so the user can
+    see something went wrong (invariant: leaves the root iff converted)."""
+    header_only = BOFA_CSV.splitlines()[0] + "\n"
+    bad = workspace / "20260507_bofa_cc_1234_(empty).csv"
+    bad.write_text(header_only)
+    rc = convert.main([])
+    assert rc == 1
+    assert bad.is_file()
+    assert not (workspace / ARCHIVE / bad.name).exists()
+    assert not (workspace / "20260507_bofa_cc_1234_(empty).qfx").exists()
+    logs = list((workspace / "logs").glob("*_run_errors.log"))
+    assert "no transactions" in logs[0].read_text()
+
+
 # --- single-file: fail-fast ---------------------------------------------------
 
 def test_f_no_trailing_digits_errors(workspace, tmp_path):
-    csv = tmp_path / "no_digits_or_token.csv"
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    csv = sub / "no_digits_or_token.csv"
     csv.write_text(BOFA_CSV)
     with pytest.raises(SystemExit) as e:
         convert.main(["-f", str(csv)])
@@ -222,7 +395,9 @@ def test_f_no_trailing_digits_errors(workspace, tmp_path):
 
 
 def test_f_unknown_token_errors(workspace, tmp_path):
-    csv = tmp_path / "20260507_bogus_1234.csv"
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    csv = sub / "20260507_bogus_1234.csv"
     csv.write_text(BOFA_CSV)
     with pytest.raises(SystemExit) as e:
         convert.main(["-f", str(csv)])
@@ -230,7 +405,9 @@ def test_f_unknown_token_errors(workspace, tmp_path):
 
 
 def test_f_account_not_in_ini_errors(workspace, tmp_path):
-    csv = tmp_path / "20260507_bofa_cc_4321.csv"
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    csv = sub / "20260507_bofa_cc_4321.csv"
     csv.write_text(BOFA_CSV)
     with pytest.raises(SystemExit) as e:
         convert.main(["-f", str(csv)])
@@ -240,7 +417,9 @@ def test_f_account_not_in_ini_errors(workspace, tmp_path):
 def test_f_wrong_token_for_digits_hints(workspace, tmp_path):
     """Digits 1234 belong to a Credit Card, but filename token says 'sa'.
     Error should hint that those digits match a different account type."""
-    csv = tmp_path / "20260507_sa_1234.csv"
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    csv = sub / "20260507_sa_1234.csv"
     csv.write_text(BOFA_CSV)
     with pytest.raises(SystemExit) as e:
         convert.main(["-f", str(csv)])
@@ -253,15 +432,12 @@ def test_batch_multi_statement_files_for_same_account(workspace):
     account ('current', 'last 30 days', '30-60 days back', etc.). All such
     files convert under batch mode, with the postfix preserved through to
     the output filename."""
-    base = workspace / "csv_sources/20260105_bofa_cc_1234.csv"
-    body = base.read_text()
-    (workspace / "csv_sources/20260507_bofa_cc_1234_(current).csv").write_text(body)
-    (workspace / "csv_sources/20260407_bofa_cc_1234_(last-30-days).csv").write_text(body)
-    (workspace / "csv_sources/20260307_bofa_cc_1234_(30-60-days-back).csv").write_text(body)
+    (workspace / "20260507_bofa_cc_1234_(current).csv").write_text(BOFA_CSV)
+    (workspace / "20260407_bofa_cc_1234_(last-30-days).csv").write_text(BOFA_CSV)
+    (workspace / "20260307_bofa_cc_1234_(30-60-days-back).csv").write_text(BOFA_CSV)
     rc = convert.main([])
     assert rc == 0
-    out_dir = workspace / "qfx_converted_output"
-    qfxs = sorted(p.name for p in out_dir.glob("20260*_bofa_*.qfx"))
+    qfxs = sorted(p.name for p in workspace.glob("20260*_bofa_*.qfx"))
     assert qfxs == [
         "20260105_bofa_cc_1234.qfx",
         "20260307_bofa_cc_1234_(30-60-days-back).qfx",
@@ -270,7 +446,7 @@ def test_batch_multi_statement_files_for_same_account(workspace):
     ]
 
 
-# --- case-insensitive filenames + bank dirs ----------------------------------
+# --- case-insensitive filenames ----------------------------------------------
 
 def test_uppercase_csv_extension_picked_up(workspace, tmp_path):
     """`.CSV` (uppercase extension) is treated the same as `.csv`."""
@@ -286,28 +462,30 @@ def test_uppercase_csv_extension_picked_up(workspace, tmp_path):
 
 def test_mixed_case_filename_token_resolves(workspace, tmp_path):
     """Type tokens in filenames are case-insensitive."""
-    csv = tmp_path / "20260507_bofa_CC_1234.csv"
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    csv = sub / "20260507_bofa_CC_1234.csv"
     csv.write_text(BOFA_CSV)
     rc = convert.main(["-f", str(csv)])
     assert rc == 0
 
 
 def test_batch_picks_up_uppercase_csv_extension(workspace):
-    """Batch mode also accepts .CSV / .Csv files."""
-    upper = workspace / "csv_sources/20260507_bofa_cc_1234.CSV"
-    upper.write_text((workspace / "csv_sources/20260105_bofa_cc_1234.csv").read_text())
+    """Batch mode also accepts .CSV / .Csv drops."""
+    upper = workspace / "20260507_bofa_cc_1234.CSV"
+    upper.write_text(BOFA_CSV)
     rc = convert.main([])
     assert rc == 0
-    assert (workspace / "qfx_converted_output/20260507_bofa_cc_1234.qfx").is_file()
+    assert (workspace / "20260507_bofa_cc_1234.qfx").is_file()
 
 
 def test_filename_bank_token_case_insensitive(workspace):
     """Bank tokens in filenames work in any case (`BOFA`, `BofA`, `bofa`)."""
-    src = workspace / "csv_sources/20260507_BoFa_cc_1234.csv"
-    src.write_text((workspace / "csv_sources/20260105_bofa_cc_1234.csv").read_text())
+    src = workspace / "20260507_BoFa_cc_1234.csv"
+    src.write_text(BOFA_CSV)
     rc = convert.main([])
     assert rc == 0
-    assert (workspace / "qfx_converted_output/20260507_BoFa_cc_1234.qfx").is_file()
+    assert (workspace / "20260507_BoFa_cc_1234.qfx").is_file()
 
 
 # --- catastrophic ------------------------------------------------------------
