@@ -1,6 +1,6 @@
 # Banking CSV to QFX
 
-[![tests](https://github.com/OWNER/Banking-CSV-to-QFX/actions/workflows/tests.yml/badge.svg)](https://github.com/OWNER/Banking-CSV-to-QFX/actions/workflows/tests.yml)
+[![tests](https://github.com/0xebjc/Banking-CSV-to-QFX/actions/workflows/tests.yml/badge.svg)](https://github.com/0xebjc/Banking-CSV-to-QFX/actions/workflows/tests.yml)
 
 Convert bank CSV exports to QFX (Intuit OFX 1.0.2) for **YNAB Classic** /
 Quicken import, with stable transaction IDs so re-imports don't duplicate.
@@ -127,17 +127,19 @@ need **no Python installed** — just Windows.
 The build runs on a Windows machine with Python 3.12 installed. The
 resulting `.exe` runs on any Windows machine without Python.
 
-**Install Python 3.12** (one-time per build host):
+**Install Python 3.11+** (one-time per build host):
 
-1. Download `python-3.12.X-amd64.exe` from
+1. Download `python-3.X.Y-amd64.exe` from
    [python.org/downloads](https://www.python.org/downloads/) — any
-   3.12 patch version, 64-bit.
+   version 3.11 or newer, 64-bit. (3.12 or 3.13 recommended.)
 2. Run the installer with **"Add python.exe to PATH"** checked, then
-   "Install Now".
+   "Install Now". The installer also registers the `py` launcher,
+   which `build.bat` uses to find the right Python automatically — so
+   even if an older Python lingers on PATH, the build picks the newest.
 
    Silent equivalent:
    ```cmd
-   python-3.12.10-amd64.exe /quiet InstallAllUsers=0 PrependPath=1 Include_test=0
+   python-3.X.Y-amd64.exe /quiet InstallAllUsers=0 PrependPath=1 Include_test=0
    ```
 
 **Build:**
