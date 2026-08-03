@@ -1,7 +1,7 @@
 """Bank registry — maps a CLI key to its parser and FI metadata.
 
-Filename convention: csv_sources/YYYYMMDD_<bank>_<type>_<digits>[_(<note>)].csv
-                  →  qfx_converted_output/YYYYMMDD_<bank>_<type>_<digits>[_(<note>)].qfx
+Filename convention: YYYYMMDD_<bank>_<type>_<digits>[_(<note>)].csv
+                  →  YYYYMMDD_<bank>_<type>_<digits>[_(<note>)].qfx
 
 Both source and output directories are flat — the bank and account type
 both live in the filename as short tokens (`bofa`, `usaa`, `usbank` /

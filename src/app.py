@@ -4,7 +4,10 @@ build distributed as a single .exe (PyInstaller).
 
 Linux/macOS users typically don't need this; just run `python convert.py`
 directly. The GUI exists so a non-CLI user can plug in a thumb drive,
-double-click the .exe, drop CSVs into downloaded/, and click Convert.
+double-click the .exe, drop bank CSVs right next to it, and click
+Convert. Fresh .qfx files appear in the same folder; converted CSVs are
+kept forever in 1_downloaded_bank_files/ and older QFX runs in
+2_qfx_backup_files/ — nothing is ever deleted automatically.
 """
 
 from __future__ import annotations
@@ -22,7 +25,7 @@ from tkinter import messagebox, scrolledtext
 
 # When PyInstaller bundles us into a single .exe, sys.frozen is True and
 # the binary unpacks itself somewhere under tempdir. We want all relative
-# paths (csv_sources/, accounts.ini, etc.) to resolve next to the .exe
+# paths (dropped CSVs, accounts.ini, etc.) to resolve next to the .exe
 # the user actually clicked, not the temp unpack dir. sys.executable
 # points at the .exe regardless.
 if getattr(sys, "frozen", False):
@@ -34,7 +37,9 @@ import convert  # noqa: E402
 
 
 APP_TITLE = "Banking CSV to QFX"
-WORKING_DIRS = ("downloaded", "csv_sources", "qfx_converted_output")
+ROOT_DIR = Path(".")
+ARCHIVE_DIR = Path("1_downloaded_bank_files")
+QFX_BACKUP_DIR = Path("2_qfx_backup_files")
 ACCOUNTS_INI = Path("accounts.ini")
 
 # Embedded template — written to accounts.ini on first launch if the
@@ -89,13 +94,18 @@ _ERROR_RE = re.compile(
 _REPORT_WIDTH = 60
 
 # A successfully-converted file line, e.g.:
-#   "  csv_sources/20260507_bofa_cc_1234_(April2026).csv  →  qfx_converted_output/...qfx  (76 txns)"
+#   "  April2026_1234.csv  →  20260507_bofa_cc_1234_(April2026).qfx  (76 txns)"
+# The canonical tokens are parsed from the OUTPUT path — the source may
+# still carry whatever messy name the bank gave it.
 _CONVERTED_RE = re.compile(
-    r"^\s+csv_sources/(\d{8})_([a-zA-Z][a-zA-Z0-9-]*)_([a-zA-Z][a-zA-Z0-9-]*)_(\d+)"
-    r"(?:_\(([^)]*)\))?\.csv\s+→\s+.+?\s+\((\d+)\s+txns\)\s*$"
+    r"^\s+.+?\s+→\s+(?:\S*/)?(\d{8})_([a-zA-Z][a-zA-Z0-9-]*)_([a-zA-Z][a-zA-Z0-9-]*)_(\d+)"
+    r"(?:_\(([^)]*)\))?\.qfx\s+\((\d+)\s+txns\)\s*$"
 )
 # Parser-internal "skipped N pending rows" notice (informational, not an error).
 _SKIP_ROWS_RE = re.compile(r"^\[\S+\]\s+Skipped\s+\d+\s+.*\s+rows\s*$")
+# Housekeeping notices from the batch prologue (backup sweep, legacy
+# migration, log cleanup) — informational, shown as-is in the report.
+_NOTICE_RE = re.compile(r"^(Migrated|Moved|Cleared)\b.+$")
 _DONE_RE = re.compile(r"^Done:\s+(\d+)\s+file\(s\)\s+converted,\s+(\d+)\s+transactions\.\s*$")
 _FAILED_RE = re.compile(
     r"^(\d+)\s+files?\s+did\s+not\s+convert\b.*?see\s+(\S+)\s*$"
@@ -132,11 +142,15 @@ def _format_run_output(raw: str) -> str:
     (60-char width, no wrapping). Returns raw text unchanged if nothing
     parseable was found, so output never silently disappears."""
     converted: list[dict] = []
+    notices: list[str] = []
     skipped_rows = False
     done: tuple[int, int] | None = None
     failed: tuple[int, str] | None = None
 
     for line in raw.splitlines():
+        if _NOTICE_RE.match(line):
+            notices.append(line.strip())
+            continue
         m = _CONVERTED_RE.match(line)
         if m:
             d, bank, type_, _digits, note, txns = m.groups()
@@ -171,6 +185,11 @@ def _format_run_output(raw: str) -> str:
     lines.append(f" Conversion run · {timestamp}")
     lines.append("═" * width)
     lines.append("")
+
+    for n in notices:
+        lines.append(f" ⓘ {n}")
+    if notices:
+        lines.append("")
 
     # Group converted files by Bank · Type for a clean per-account view.
     groups: dict[tuple[str, str], list[dict]] = {}
@@ -210,6 +229,26 @@ def _format_run_output(raw: str) -> str:
     return "\n".join(lines)
 
 
+def _count_files(directory: Path, suffix: str) -> int:
+    """Case-insensitive count of files with the given suffix."""
+    if not directory.is_dir():
+        return 0
+    return sum(
+        1 for p in directory.iterdir()
+        if p.is_file() and p.suffix.lower() == suffix
+    )
+
+
+def _converted_count(raw: str) -> int:
+    """Number of files convert.main() reported as converted, parsed from
+    its 'Done: N file(s) converted, M transactions.' line. 0 if absent."""
+    for line in raw.splitlines():
+        m = _DONE_RE.match(line)
+        if m:
+            return int(m.group(1))
+    return 0
+
+
 def _open_in_file_manager(path: Path) -> None:
     """Open the given directory in the OS's native file manager."""
     path.mkdir(parents=True, exist_ok=True)
@@ -226,41 +265,33 @@ class App:
         root.title(APP_TITLE)
         root.geometry("760x520")
 
-        # First-launch bootstrap: auto-create the working dirs and a
-        # starter accounts.ini if any are missing, so the user can drop
-        # the .exe into an empty folder and have everything they need.
-        for d in WORKING_DIRS:
-            Path(d).mkdir(parents=True, exist_ok=True)
+        # First-launch bootstrap: write a starter accounts.ini if it's
+        # missing. That's the only setup the app needs — CSVs are
+        # dropped right into this folder, and the archive/backup dirs
+        # are created on demand by the conversion run itself.
         self._created_accounts_ini = False
         if not ACCOUNTS_INI.exists():
             ACCOUNTS_INI.write_text(_ACCOUNTS_INI_TEMPLATE, encoding="utf-8")
             self._created_accounts_ini = True
 
-        # Big convert button at the top
-        top = tk.Frame(root)
-        top.pack(fill="x", padx=10, pady=(10, 5))
-        self.convert_btn = tk.Button(
-            top, text="Convert", command=self.convert,
-            bg="#28a745", fg="white", font=("Helvetica", 14, "bold"),
-            height=2, cursor="hand2",
-        )
-        self.convert_btn.pack(side="left", fill="x", expand=True)
-
-        # Folder + file shortcuts
+        # Toolbar: folder + file shortcuts across the top
         folders = tk.Frame(root)
-        folders.pack(fill="x", padx=10, pady=5)
+        folders.pack(fill="x", padx=10, pady=(10, 5))
         tk.Button(
             folders, text="Edit accounts.ini",
             command=lambda: _open_in_file_manager(ACCOUNTS_INI),
         ).pack(side="left", padx=4)
-        for name in WORKING_DIRS:
-            tk.Button(
-                folders, text=f"Open {name}/",
-                command=lambda d=name: _open_in_file_manager(Path(d)),
-            ).pack(side="left", padx=4)
-        tk.Button(folders, text="Quit", command=root.quit).pack(side="right")
         tk.Button(
-            folders, text="Clear Files",
+            folders, text="Open this folder",
+            command=lambda: _open_in_file_manager(Path.cwd()),
+        ).pack(side="left", padx=4)
+        for d in (ARCHIVE_DIR, QFX_BACKUP_DIR):
+            tk.Button(
+                folders, text=f"Open {d.name}/",
+                command=lambda p=d: _open_in_file_manager(p),
+            ).pack(side="left", padx=4)
+        tk.Button(
+            folders, text="Clear QFX backups",
             command=self.clear_files, fg="#990000", cursor="hand2",
         ).pack(side="right", padx=4)
 
@@ -283,9 +314,24 @@ class App:
             "heading", font=("Consolas", 10, "bold"), foreground="#222222",
         )
 
-        # Status line
+        # Bottom action bar: status on the left, the primary Convert
+        # button at the bottom-right — sized like a button, not a banner.
+        bottom = tk.Frame(root)
+        bottom.pack(fill="x", padx=10, pady=(0, 10))
+        self.convert_btn = tk.Button(
+            bottom, text="▶  Convert", command=self.convert,
+            bg="#28a745", fg="white", activebackground="#218838",
+            activeforeground="white", font=("Helvetica", 13, "bold"),
+            padx=28, pady=8, relief="raised", bd=2, cursor="hand2",
+        )
+        self.convert_btn.pack(side="right")
+        tk.Button(bottom, text="Quit", command=root.quit).pack(
+            side="right", padx=(0, 12), pady=6
+        )
         self.status = tk.StringVar(value="")
-        tk.Label(root, textvariable=self.status, anchor="w").pack(fill="x", padx=10, pady=(0, 8))
+        tk.Label(bottom, textvariable=self.status, anchor="w").pack(
+            side="left", fill="x", expand=True
+        )
 
         self._splash()
 
@@ -297,16 +343,21 @@ class App:
             self._log(
                 "First launch — created starter accounts.ini.\n"
                 "Click 'Edit accounts.ini' above to fill it in with your "
-                "bank accounts, save, then drop CSV exports into "
-                "downloaded/ and click Convert.\n\n"
+                "bank accounts, save, then drop CSV exports into this "
+                "folder (next to the app) and click Convert.\n\n"
             )
         else:
             self._log(f"accounts.ini: found ({ACCOUNTS_INI.stat().st_size} bytes)\n")
-            for d in WORKING_DIRS:
-                p = cwd / d
-                count = sum(1 for _ in p.glob("*.csv")) if p.is_dir() else 0
-                self._log(f"  {d}/: {count} CSV file(s)\n")
-            self._log("\nDrop bank exports into downloaded/, then click Convert.\n\n")
+            n_csv = _count_files(ROOT_DIR, ".csv")
+            n_qfx = _count_files(ROOT_DIR, ".qfx")
+            self._log(f"  CSV files waiting to convert: {n_csv}\n")
+            self._log(f"  QFX files from the last run:  {n_qfx}\n")
+            self._log(
+                "\nDrop bank exports into this folder (next to the app), "
+                "then click Convert.\nConverted CSVs are kept in "
+                f"{ARCHIVE_DIR.name}/; older QFX runs move to "
+                f"{QFX_BACKUP_DIR.name}/.\n\n"
+            )
 
     def _log(self, text: str) -> None:
         """Append text to the log pane. Lines pick a tag per their content:
@@ -332,58 +383,47 @@ class App:
         self.log_pane.update_idletasks()
 
     def clear_files(self) -> None:
-        """Delete every CSV in downloaded/ + csv_sources/ and every QFX
-        in qfx_converted_output/. Shows a confirmation dialog with
-        per-folder counts so it's intentional. Folders themselves and
-        accounts.ini are preserved."""
-        targets = (
-            (Path("downloaded"), "*.csv"),
-            (Path("csv_sources"), "*.csv"),
-            (Path("qfx_converted_output"), "*.qfx"),
+        """Delete the old QFX files accumulated in 2_qfx_backup_files/.
+        These are the only files that are safe to throw away — they can
+        be regenerated from the CSV archive at any time. CSV files
+        (dropped or archived) are NEVER touched by this button."""
+        files = (
+            sorted(QFX_BACKUP_DIR.glob("*.qfx"))
+            if QFX_BACKUP_DIR.is_dir() else []
         )
-        plan: list[tuple[Path, list[Path]]] = []
-        for folder, pattern in targets:
-            files = sorted(folder.glob(pattern)) if folder.is_dir() else []
-            plan.append((folder, files))
-
-        total = sum(len(files) for _, files in plan)
-        if total == 0:
+        if not files:
             messagebox.showinfo(
-                "Clear Files",
-                "Nothing to clear — all three working folders are already empty.",
+                "Clear QFX backups",
+                f"Nothing to clear — {QFX_BACKUP_DIR.name}/ is empty.",
             )
             return
 
-        message_lines = ["Delete the following files?", ""]
-        for folder, files in plan:
-            if files:
-                message_lines.append(f"   • {len(files)} file(s) in {folder.name}/")
-        message_lines += [
-            "",
-            "Folders, accounts.ini, and logs are kept.",
-            "This cannot be undone.",
-        ]
         if not messagebox.askyesno(
-            "Clear Files", "\n".join(message_lines), icon="warning"
+            "Clear QFX backups",
+            f"Delete {len(files)} old QFX file(s) from "
+            f"{QFX_BACKUP_DIR.name}/?\n\n"
+            "These are outputs from previous runs and can be regenerated "
+            "from the saved bank CSVs at any time.\n"
+            "No CSV files are touched.",
+            icon="warning",
         ):
             return
 
         deleted = 0
         errors: list[str] = []
-        for _, files in plan:
-            for f in files:
-                try:
-                    f.unlink()
-                    deleted += 1
-                except OSError as e:
-                    errors.append(f"{f}: {e}")
+        for f in files:
+            try:
+                f.unlink()
+                deleted += 1
+            except OSError as e:
+                errors.append(f"{f}: {e}")
 
-        self._log(f"\nCleared {deleted} file(s) from working folders.\n")
+        self._log(f"\nCleared {deleted} old QFX file(s) from {QFX_BACKUP_DIR.name}/.\n")
         for err in errors:
             self._log(f"  ⚠ Could not delete {err}\n")
         self._log("\n")
         self.status.set(
-            f"Cleared {deleted} file{'s' if deleted != 1 else ''}."
+            f"Cleared {deleted} backup QFX file{'s' if deleted != 1 else ''}."
         )
 
     def convert(self) -> None:
@@ -401,7 +441,8 @@ class App:
             rc = 1
             buf.write(f"\nUnexpected error: {e}\n")
         # Reformat the captured raw output into the polished report.
-        self._log(_format_run_output(buf.getvalue()))
+        raw = buf.getvalue()
+        self._log(_format_run_output(raw))
         if rc == 0:
             self.status.set("Done — all files converted successfully.")
         elif rc == 1:
@@ -409,6 +450,13 @@ class App:
         else:
             self.status.set("Setup error — see log above.")
         self.convert_btn.configure(state="normal")
+        # Pop open the folder when something new landed, so the fresh
+        # QFX files are right in front of the user for import.
+        if rc in (0, 1) and _converted_count(raw) > 0:
+            try:
+                _open_in_file_manager(Path.cwd())
+            except OSError:
+                pass  # no file manager available — the log still shows the path
 
 
 def main() -> None:

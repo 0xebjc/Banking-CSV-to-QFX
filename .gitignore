@@ -1,8 +1,10 @@
 # User transaction data — never commit actual exports or generated outputs.
-# Directory structure is preserved via .gitkeep files in each subdir.
+# The app creates its working folders on demand; nothing to track.
 *.csv
 *.qfx
 *.ofx
+1_downloaded_bank_files/
+2_qfx_backup_files/
 
 # Defensive: account numbers must never be checked in. Block any config file
 # that might contain them — populate accounts.ini locally only (see template).
