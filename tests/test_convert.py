@@ -316,3 +316,47 @@ def test_batch_missing_accounts_ini_errors(empty_workspace):
     with pytest.raises(SystemExit) as e:
         convert.main([])
     assert "accounts.ini" in str(e.value)
+
+
+# --- log rotation ------------------------------------------------------------
+
+def test_batch_purges_prior_day_logs(workspace):
+    """First batch run of a new day deletes log files from earlier
+    dates; same-day logs are kept. New errors during today's run still
+    produce a fresh log."""
+    from datetime import datetime
+    logs = workspace / "logs"
+    logs.mkdir()
+    today = datetime.now().strftime("%Y%m%d")
+
+    # Three stale logs from prior days + one from today.
+    stale_a = logs / "20250101_120000_run_errors.log"
+    stale_b = logs / "20251231_235959_run_errors.log"
+    stale_c = logs / "20260101_000000_run_errors.log"
+    same_day = logs / f"{today}_010101_run_errors.log"
+    for f in (stale_a, stale_b, stale_c, same_day):
+        f.write_text("placeholder")
+
+    # Run with no errors so no new log is written by the conversion itself
+    rc = convert.main([])
+    assert rc == 0
+
+    # Stale logs gone; same-day log retained.
+    assert not stale_a.exists()
+    assert not stale_b.exists()
+    assert not stale_c.exists()
+    assert same_day.exists()
+
+
+def test_batch_keeps_all_same_day_logs_across_multiple_runs(workspace):
+    """Multiple runs in the same day accumulate logs (purge only removes
+    files from prior days, not today's earlier runs)."""
+    from datetime import datetime
+    logs = workspace / "logs"
+    logs.mkdir()
+    today = datetime.now().strftime("%Y%m%d")
+    older_today = logs / f"{today}_000001_run_errors.log"
+    older_today.write_text("from an earlier run today")
+
+    convert.main([])
+    assert older_today.exists(), "same-day logs must survive the purge"

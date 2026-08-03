@@ -239,6 +239,25 @@ def _write_error_log(errors: List[Tuple[Path, str]]) -> Optional[Path]:
     return log_path
 
 
+def _purge_old_logs(today_yyyymmdd: str) -> int:
+    """Delete logs/*_run_errors.log files whose YYYYMMDD prefix doesn't
+    match today's date. Run at the start of each batch so the logs/
+    directory only ever holds entries from the current day's runs.
+    Returns the count of files deleted."""
+    if not LOG_DIR.is_dir():
+        return 0
+    deleted = 0
+    today_prefix = f"{today_yyyymmdd}_"
+    for log in LOG_DIR.glob("*_run_errors.log"):
+        if not log.name.startswith(today_prefix):
+            try:
+                log.unlink()
+                deleted += 1
+            except OSError:
+                pass
+    return deleted
+
+
 def _print_summary(errors: List[Tuple[Path, str]], log_path: Optional[Path]) -> None:
     if not errors:
         return
@@ -263,6 +282,13 @@ def _run_batch(rows: List[dict], output_override: Optional[Path]) -> int:
     if not CSV_SOURCES.is_dir():
         print(f"no {CSV_SOURCES}/ directory present", file=sys.stderr)
         return 2
+
+    # Sweep stale log files from previous days at the start of every
+    # batch. Same-day runs accumulate; the first run of a new day clears
+    # everything older first.
+    purged = _purge_old_logs(datetime.now().strftime("%Y%m%d"))
+    if purged:
+        print(f"Cleared {purged} log file(s) from previous days")
 
     moved, ingest_errors = ingest_downloaded(rows)
     if moved:
