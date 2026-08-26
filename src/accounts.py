@@ -1,8 +1,8 @@
 """accounts.ini: source-of-truth lookup for account numbers and bank routing.
 
-The file is a 3-column table:
+The file is a 3-column table, with an optional 4th column:
 
-    Bank, Account Type, Account Number
+    Bank, Account Type, Account Number [, Previous Account Number]
 
 Format auto-detection on the header line:
   - Comma in header        → comma-separated (CSV)
@@ -25,9 +25,27 @@ fields.
 
 Lines starting with `#` or `;` and blank lines are ignored.
 
+Previous Account Number (optional, per row):
+  For when the bank reissues an account under a new number (e.g. card
+  theft). YNAB scopes duplicate detection to the account id inside the
+  QFX, so changing the emitted ACCTID makes every transaction look new
+  and re-imports the overlap as duplicates. When this column is set:
+
+    - The QFX ACCTID is the PREVIOUS number (the identity YNAB already
+      knows) — see qfx_account_id().
+    - Filename digits match against EITHER column, so files named after
+      the old or the new number both resolve to the row (and --rebuild
+      keeps working on archived files named after the old number).
+
+  Leave the column empty (or omit it) and the row behaves as before:
+  the Account Number itself is emitted. If the account is ever reissued
+  more than once, keep the ORIGINAL number here — the emitted id must
+  stay stable across the account's whole history in YNAB.
+
 Account-number matching:
   A user-supplied identifier (CLI -a, or trailing digits from a
-  filename) is matched dynamically against the Account Number column:
+  filename) is matched dynamically against the Account Number column
+  (and the Previous Account Number column, when present):
 
     - Exact full-equality is always accepted.
     - Right-aligned suffix matching is accepted at length ≥ 4.
@@ -63,6 +81,8 @@ _HEADER_ALIASES = {
     "bank": "bank",
     "account type": "account_type",
     "account number": "account_number",
+    "previous account number": "previous_account_number",
+    "prev account number": "previous_account_number",
 }
 _WS_SPLIT_RE = re.compile(r"\s{2,}|\t+")
 _QUOTED_RE = re.compile(r'^([\"\'])(.*)\1$')
@@ -164,6 +184,9 @@ def load_accounts(path: Path = DEFAULT_PATH) -> List[Dict[str, str]]:
         row["account_number"] = _NON_DIGIT_RE.sub("", raw_acct)
         if not row["account_number"]:
             continue
+        row["previous_account_number"] = _NON_DIGIT_RE.sub(
+            "", row.get("previous_account_number", "")
+        )
         # Canonicalize Bank + Account Type via the alias tables in banks.py
         # so abbreviated/lowercased values ("BofA", "credit-card") match.
         canonical_bank = resolve_bank(row.get("bank", ""))
@@ -176,11 +199,30 @@ def load_accounts(path: Path = DEFAULT_PATH) -> List[Dict[str, str]]:
     return rows
 
 
+def _matchable_numbers(row: Dict[str, str]) -> List[str]:
+    """The account numbers a row can be identified by: the current
+    Account Number, plus the Previous Account Number when set."""
+    nums = [row.get("account_number", "")]
+    prev = row.get("previous_account_number", "")
+    if prev:
+        nums.append(prev)
+    return [n for n in nums if n]
+
+
+def qfx_account_id(row: Dict[str, str]) -> str:
+    """The ACCTID to write into the QFX for this row. Uses the Previous
+    Account Number when set: after a bank reissues an account, YNAB only
+    dedups correctly if the emitted account id never changes, so we keep
+    emitting the number YNAB originally learned."""
+    return row.get("previous_account_number") or row.get("account_number", "")
+
+
 def find_matching_rows(
     provided: str, rows: List[Dict[str, str]]
 ) -> List[Dict[str, str]]:
-    """Match `provided` against the Account Number column. Returns the
-    list of matching rows (zero, one, or many).
+    """Match `provided` against the Account Number column (and Previous
+    Account Number, when a row has one). Returns the list of matching
+    rows (zero, one, or many).
 
     Match rules:
       - Exact full equality always counts.
@@ -195,8 +237,11 @@ def find_matching_rows(
         return []
     if len(provided) < MIN_SUFFIX_LEN:
         # Below the suffix floor: only exact full match counts.
-        return [r for r in rows if r.get("account_number") == provided]
-    return [r for r in rows if r.get("account_number", "").endswith(provided)]
+        return [r for r in rows if provided in _matchable_numbers(r)]
+    return [
+        r for r in rows
+        if any(n.endswith(provided) for n in _matchable_numbers(r))
+    ]
 
 
 def bank_key_for(row: Dict[str, str], banks) -> Optional[str]:

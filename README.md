@@ -117,7 +117,7 @@ folder that's safe to empty (the GUI has a button for exactly that).
 
 ## `accounts.ini`
 
-Three columns. Comma, tab, or whitespace-aligned:
+Three columns, plus an optional fourth. Comma, tab, or whitespace-aligned:
 
 ```
 Bank,Account Type,Account Number
@@ -129,6 +129,29 @@ USAA,Checking,12345678
 - Spaces / dashes / parens in `Account Number` are stripped before matching.
 - Bank and Type values are case-insensitive and accept aliases (`BofA`, `cc`,
   `checking-account`, etc. — see `banks.py`).
+
+### Reissued account numbers (`Previous Account Number`)
+
+If the bank reissues an account under a new number (card theft, fraud
+replacement), add the old number in an optional fourth column instead of
+adding a new row:
+
+```
+Bank,Account Type,Account Number,Previous Account Number
+Bank of America,Credit Card,5000 6666 7777 8888,4111 2222 3333 4444
+```
+
+- Filename digits match against **either** number, so old archived files
+  and new downloads both resolve to the same row (`--rebuild` keeps
+  working).
+- The generated QFX carries the **previous** number as its `ACCTID`. YNAB
+  scopes duplicate detection to that id — if it changes, every
+  overlapping transaction re-imports as a duplicate, so the tool keeps
+  emitting the id YNAB originally learned.
+- The column is optional per row; leave it empty for normal accounts. If
+  an account is ever reissued again, keep the *original* number in this
+  column — the emitted id must stay stable for the account's whole
+  history in YNAB.
 
 ## Filename convention
 

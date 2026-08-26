@@ -68,6 +68,7 @@ from accounts import (
     bank_key_for,
     find_matching_rows,
     load_accounts,
+    qfx_account_id,
 )
 from banks import (
     BANKS,
@@ -161,7 +162,9 @@ def _convert_one(
 
 
 def _resolve_via_filename(csv_path: Path, rows: List[dict]) -> Tuple[str, str]:
-    """Filename → (full_account_number, bank_key) via accounts.ini.
+    """Filename → (qfx_account_id, bank_key) via accounts.ini. The
+    returned id is what gets emitted as the QFX ACCTID — the row's
+    Previous Account Number when set, else its Account Number.
 
     Raises ResolutionError on any per-file resolution failure so callers
     can decide whether to abort or accumulate.
@@ -236,7 +239,7 @@ def _resolve_via_filename(csv_path: Path, rows: List[dict]) -> Tuple[str, str]:
             f"is registered for Bank='{row.get('bank')}' "
             f"Account Type='{row.get('account_type')}' in banks.py"
         )
-    return row["account_number"], bank_key
+    return qfx_account_id(row), bank_key
 
 
 def _write_error_log(errors: List[Tuple[Path, str]]) -> Optional[Path]:
