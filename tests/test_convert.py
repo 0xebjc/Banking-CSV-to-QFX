@@ -68,6 +68,47 @@ def test_batch_creates_dirs_on_demand(workspace):
     assert not (workspace / BACKUP).exists()
 
 
+# --- reissued account numbers (Previous Account Number column) ---------------
+
+def test_previous_account_number_emitted_as_acctid(workspace):
+    """After a bank reissues an account (e.g. card theft), the ini row's
+    4th column keeps the QFX ACCTID stable: files named after the NEW
+    number convert, but the QFX carries the OLD number — the account
+    identity YNAB already knows — so nothing re-imports as duplicates."""
+    (workspace / "accounts.ini").write_text(
+        "Bank,Account Type,Account Number,Previous Account Number\n"
+        "Bank of America,Credit Card,5000666677778888,4000111122221234\n"
+        "USAA,Savings,99988875678,\n"
+        "USAA,Checking,55544439999,\n"
+    )
+    # New download, named with the reissued card's digits.
+    (workspace / "20260901_bofa_cc_8888.csv").write_text(BOFA_CSV)
+
+    rc = convert.main([])
+    assert rc == 0
+    qfx = (workspace / "20260901_bofa_cc_8888.qfx").read_text()
+    assert "<ACCTID>4000111122221234" in qfx
+    assert "5000666677778888" not in qfx
+
+
+def test_previous_account_number_matches_old_filenames(workspace):
+    """Files named after the OLD number (the pre-reissue archive) still
+    resolve to the row and emit the same stable ACCTID — --rebuild keeps
+    reproducing identical output after the ini is updated."""
+    (workspace / "accounts.ini").write_text(
+        "Bank,Account Type,Account Number,Previous Account Number\n"
+        "Bank of America,Credit Card,5000666677778888,4000111122221234\n"
+        "USAA,Savings,99988875678,\n"
+        "USAA,Checking,55544439999,\n"
+    )
+    # workspace's stock 20260105_bofa_cc_1234.csv is named after the old
+    # number's last-4 — it must still convert, with the old ACCTID.
+    rc = convert.main([])
+    assert rc == 0
+    qfx = (workspace / "20260105_bofa_cc_1234.qfx").read_text()
+    assert "<ACCTID>4000111122221234" in qfx
+
+
 # --- QFX backup sweep --------------------------------------------------------
 
 def test_batch_moves_previous_qfx_to_backup(workspace):

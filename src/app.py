@@ -58,6 +58,12 @@ _ACCOUNTS_INI_TEMPLATE = """\
 #   USAA,Checking,12345678
 #   USBank,Checking,1234567890
 #
+# Optional 4th column (Previous Account Number) — for when the bank
+# reissues an account under a new number (e.g. card theft). Filenames
+# match either number; the QFX keeps the previous number as its account
+# id so YNAB doesn't re-import everything as duplicates:
+#   Bank of America,Credit Card,5000 6666 7777 8888,4111 2222 3333 4444
+#
 # Bank aliases:    Bank of America / BofA / BoA / BAC
 #                  USAA / USAA FSB
 #                  USBank / U.S. Bank / USB

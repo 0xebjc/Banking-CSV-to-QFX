@@ -11,6 +11,7 @@ from accounts import (
     filter_rows_for_bank,
     find_matching_rows,
     load_accounts,
+    qfx_account_id,
 )
 from banks import BANKS
 
@@ -332,6 +333,83 @@ def test_match_dynamic_suffix_rules(account_number, provided, expect_match):
     rows = [{"account_number": account_number, "bank": "X", "account_type": "Y"}]
     matches = find_matching_rows(provided, rows)
     assert bool(matches) is expect_match
+
+
+# --- Previous Account Number (reissued accounts) -----------------------------
+
+def test_load_previous_account_number_column(tmp_path):
+    """Optional 4th column parses; non-digits are stripped like the main
+    Account Number; rows without a value get an empty string."""
+    ini = _write_ini(tmp_path, """\
+Bank,Account Type,Account Number,Previous Account Number
+Bank of America,Credit Card,5000 6666 7777 8888,4111 2222 3333 4444
+USAA,Savings,99988875678,
+""")
+    rows = load_accounts(ini)
+    assert rows[0]["previous_account_number"] == "4111222233334444"
+    assert rows[1]["previous_account_number"] == ""
+
+
+def test_load_previous_column_absent_defaults_empty(tmp_path):
+    """3-column files (the normal case) still load; the field is present
+    and empty so downstream code never needs to special-case it."""
+    ini = _write_ini(tmp_path, """\
+Bank,Account Type,Account Number
+USAA,Savings,99988875678
+""")
+    rows = load_accounts(ini)
+    assert rows[0]["previous_account_number"] == ""
+
+
+def test_load_previous_column_whitespace_aligned(tmp_path):
+    ini = _write_ini(tmp_path, """\
+Bank        Account Type        Account Number       Previous Account Number
+BofA        Credit Card         5000 6666 7777 8888  4111 2222 3333 4444
+USAA        Savings             9988776655
+""")
+    rows = load_accounts(ini)
+    assert rows[0]["account_number"] == "5000666677778888"
+    assert rows[0]["previous_account_number"] == "4111222233334444"
+    assert rows[1]["previous_account_number"] == ""
+
+
+def test_find_matching_rows_matches_previous_number_suffix():
+    """Filename digits resolve through EITHER the current or the previous
+    number — old archived files keep matching after a reissue."""
+    rows = [{
+        "account_number": "5000666677778888",
+        "previous_account_number": "4111222233334444",
+        "bank": "X", "account_type": "Y",
+    }]
+    assert find_matching_rows("8888", rows) == rows      # current suffix
+    assert find_matching_rows("4444", rows) == rows      # previous suffix
+    assert find_matching_rows("4111222233334444", rows) == rows  # previous full
+    assert find_matching_rows("1234", rows) == []        # neither
+
+
+def test_find_matching_rows_row_returned_once_when_both_match():
+    rows = [{
+        "account_number": "12347890",
+        "previous_account_number": "56787890",
+        "bank": "X", "account_type": "Y",
+    }]
+    assert find_matching_rows("7890", rows) == rows  # one entry, not two
+
+
+def test_qfx_account_id_prefers_previous():
+    row = {
+        "account_number": "5000666677778888",
+        "previous_account_number": "4111222233334444",
+    }
+    assert qfx_account_id(row) == "4111222233334444"
+
+
+def test_qfx_account_id_falls_back_to_current():
+    """Empty/absent previous number → current behavior (the Account
+    Number itself is emitted)."""
+    assert qfx_account_id({"account_number": "9988776655",
+                           "previous_account_number": ""}) == "9988776655"
+    assert qfx_account_id({"account_number": "9988776655"}) == "9988776655"
 
 
 # --- bank registry lookup ----------------------------------------------------

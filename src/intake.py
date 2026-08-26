@@ -39,7 +39,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from accounts import MIN_SUFFIX_LEN, bank_key_for, find_matching_rows
+from accounts import (
+    MIN_SUFFIX_LEN,
+    bank_key_for,
+    find_matching_rows,
+    qfx_account_id,
+)
 from banks import BANKS, PREFERRED_TYPE_TOKEN, resolve_account_type, resolve_bank
 
 INBOX_DIR = Path(".")
@@ -71,7 +76,8 @@ class IngestPlan:
     src: Path             # the file as dropped into the root
     dest: Path            # canonical destination under 1_downloaded_bank_files/
     bank_key: str         # key into BANKS for parser/defaults
-    account_number: str   # full account number from accounts.ini
+    account_number: str   # id to emit as the QFX ACCTID (the row's Previous
+                          # Account Number when set, else its Account Number)
 
 
 def drain_dir(src_dir: Path, dest_dir: Path, suffix: str) -> int:
@@ -292,7 +298,7 @@ def plan_ingest(
         dest = _find_unique_dest(
             archive_dir, date_part, bank_tok, type_tok, digits, existing_note or ""
         )
-        return IngestPlan(src, dest, bank_key, row["account_number"])
+        return IngestPlan(src, dest, bank_key, qfx_account_id(row))
 
     row, matched_run, all_runs = _match_filename_to_row(stem, rows)
     if row is None:
@@ -318,7 +324,7 @@ def plan_ingest(
                 dest = _find_unique_dest(
                     archive_dir, date, bank.bank_token, type_token, digits, note
                 )
-                return IngestPlan(src, dest, content_key, row["account_number"])
+                return IngestPlan(src, dest, content_key, qfx_account_id(row))
             raise IngestError(
                 f"no digit sequence of {MIN_SUFFIX_LEN}+ characters found "
                 f"in filename, and the file contents did not match exactly "
@@ -353,4 +359,4 @@ def plan_ingest(
     dest = _find_unique_dest(
         archive_dir, date, bank.bank_token, type_token, matched_run, note
     )
-    return IngestPlan(src, dest, bank_key, row["account_number"])
+    return IngestPlan(src, dest, bank_key, qfx_account_id(row))

@@ -1,14 +1,27 @@
 # Copy to accounts.ini and add a row per account. accounts.ini is gitignored.
 #
-# Format: 3 columns. Use commas, tabs, or 2+ spaces between columns.
+# Format: 3 columns, plus an optional 4th. Use commas, tabs, or 2+ spaces
+# between columns.
 # Bank and Account Type are case-insensitive and accept aliases.
-# Account Number can include spaces / dashes / parens for readability.
+# Account numbers can include spaces / dashes / parens for readability.
 #
 #   Bank,Account Type,Account Number
 #   Bank of America,Credit Card,4111 2222 3333 4444
 #   USAA,Savings,9988776655
 #   USAA,Checking,12345678
 #   USBank,Checking,1234567890
+#
+# Optional 4th column — Previous Account Number. Use it when the bank
+# reissues an account under a new number (e.g. after card theft):
+#
+#   Bank,Account Type,Account Number,Previous Account Number
+#   Bank of America,Credit Card,5000 6666 7777 8888,4111 2222 3333 4444
+#
+# Filenames then match against EITHER number, and the generated QFX keeps
+# the PREVIOUS number as its account id — YNAB dedups by that id, so
+# keeping it stable prevents every transaction re-importing as a
+# duplicate. Leave the column empty (or omit it) for normal accounts.
+# If an account is reissued again later, keep the ORIGINAL number here.
 #
 # Aliases (see banks.py for the full list):
 #   Bank of America / BofA / BoA / BAC
