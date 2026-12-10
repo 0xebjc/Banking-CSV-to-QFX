@@ -338,9 +338,8 @@ class App:
         root.configure(bg=c["chrome"])
         plain_btn = dict(
             bg=c["button"], fg=c["fg"], activebackground=c["button_hi"],
-            activeforeground=c["fg"], relief="flat", bd=0,
-            highlightthickness=1, highlightbackground=c["comment"],
-            cursor="hand2",
+            activeforeground=c["fg"], relief="raised", bd=2,
+            highlightthickness=0, cursor="hand2",
         )
         root.geometry("900x580")
         root.minsize(820, 420)
@@ -381,33 +380,28 @@ class App:
             folders, text="QUIT", command=root.quit,
             bg="#c62828", fg="white", activebackground="#a31f1f",
             activeforeground="white", font=top_font,
-            padx=14, pady=4, relief="raised", bd=2, cursor="hand2",
+            padx=14, pady=4, relief="raised", bd=2, highlightthickness=0, cursor="hand2",
         ).pack(side="right", padx=4)
 
-        # Status line, then the bottom action bar: Delete (red) in the
-        # centre, the primary Convert button at the bottom-right.
+        # Status line, then the bottom action bar: Delete Downloads at
+        # the bottom-left (grey like the top buttons, pink text as a
+        # warning), the primary Convert button at the bottom-right.
         # Both are packed BEFORE the log pane so they keep their space
         # when the window is made small.
         bottom = tk.Frame(root, bg=c["chrome"])
         bottom.pack(side="bottom", fill="x", padx=10, pady=(0, 10))
-        # Equal-width outer columns keep the middle one truly centred.
-        bottom.columnconfigure(0, weight=1, uniform="side")
-        bottom.columnconfigure(2, weight=1, uniform="side")
+        delete_btn = dict(plain_btn, fg=c["red"], activeforeground=c["red"])
         tk.Button(
             bottom, text="Delete Downloads", command=self.delete_downloads,
-            bg="#c62828", fg="white", activebackground="#a31f1f",
-            activeforeground="white", font=("Helvetica", 12, "bold"),
-            padx=16, pady=6, relief="raised", bd=2, cursor="hand2",
-        ).grid(row=0, column=1)
-        right = tk.Frame(bottom, bg=c["chrome"])
-        right.grid(row=0, column=2, sticky="e")
+            font=("Helvetica", 12, "bold"), padx=10, pady=4, **delete_btn,
+        ).pack(side="left", padx=4)
         self.convert_btn = tk.Button(
-            right, text="▶  Convert", command=self.convert,
+            bottom, text="▶  Convert", command=self.convert,
             bg="#28a745", fg="white", activebackground="#218838",
             activeforeground="white", font=("Helvetica", 13, "bold"),
-            padx=28, pady=8, relief="raised", bd=2, cursor="hand2",
+            padx=28, pady=8, relief="raised", bd=2, highlightthickness=0, cursor="hand2",
         )
-        self.convert_btn.pack(side="right")
+        self.convert_btn.pack(side="right", padx=4)
 
         self.status = tk.StringVar(value="")
         self.status_label = tk.Label(
