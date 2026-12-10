@@ -299,6 +299,18 @@ def _open_in_file_manager(path: Path) -> None:
         subprocess.Popen(["xdg-open", str(path)])
 
 
+def _open_for_editing(path: Path) -> None:
+    """Open a text file (accounts.ini) in the platform's text editor.
+    On Windows this is Notepad explicitly — `.ini` may have no usable
+    default app, and os.startfile would then do nothing."""
+    if sys.platform == "win32":
+        subprocess.Popen(["notepad.exe", str(path)])
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", "-t", str(path)])
+    else:
+        subprocess.Popen(["xdg-open", str(path)])
+
+
 # ---------- Dark theme (Monokai) ---------------------------------------------
 # One palette for the whole window; the log pane uses it like a terminal,
 # with a different colour per kind of line (see App._log).
@@ -357,8 +369,7 @@ class App:
                 command=command, **btn,
             ).pack(side="left", padx=4)
 
-        top_button("Edit Accounts", "purple",
-                   lambda: _open_in_file_manager(ACCOUNTS_INI))
+        top_button("Edit Accounts", "purple", self.edit_accounts)
         top_button("Open Folder", "green",
                    lambda: _open_in_file_manager(Path.cwd()))
         top_button("Open Downloads", "green",
@@ -466,6 +477,21 @@ class App:
                 "then click Convert.\nConverted CSVs are kept in "
                 f"{ARCHIVE_DIR.name}/; older QFX runs move to "
                 f"{QFX_BACKUP_DIR.name}/.\n\n"
+            )
+
+    def edit_accounts(self) -> None:
+        """Open accounts.ini in a text editor (recreating the starter
+        file if it has gone missing). Any failure is shown, not
+        swallowed."""
+        try:
+            if not ACCOUNTS_INI.exists():
+                ACCOUNTS_INI.write_text(_ACCOUNTS_INI_TEMPLATE, encoding="utf-8")
+            _open_for_editing(ACCOUNTS_INI.resolve())
+        except OSError as e:
+            messagebox.showerror(
+                "Edit Accounts",
+                f"Could not open {ACCOUNTS_INI.resolve()} for editing:\n{e}\n\n"
+                "Use Open Folder and open accounts.ini with Notepad.",
             )
 
     def _set_status(self, text: str, kind: str = "info") -> None:
