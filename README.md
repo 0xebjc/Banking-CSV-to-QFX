@@ -15,7 +15,7 @@ For when your bank stops offering QFX downloads but still gives you CSV.
 
 ## Install
 
-Python 3.9+. No runtime dependencies.
+Python 3.10+. No runtime dependencies.
 
 ```bash
 git clone <repo-url>
