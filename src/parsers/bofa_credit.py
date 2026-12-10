@@ -1,8 +1,12 @@
 """Bank of America credit card CSV parser.
 
 CSV columns: Posted Date, Reference Number, Payee, Address, Amount
-- Posted Date is MM/DD/YYYY; empty for pending/temp transactions (skipped).
-- Reference Number is unique per posted transaction → ideal FITID.
+- Posted Date is MM/DD/YYYY; empty for pending/temp transactions (skipped
+  and listed in the run output).
+- Reference Number is unique per posted transaction → ideal FITID. A posted
+  row without one gets a deterministic hash of date|payee|amount, with a #N
+  suffix for same-day look-alikes (same scheme as the USAA parser).
+- A row with an unreadable date or amount fails the whole file (ParseError).
 - Amount sign matches YNAB's CC convention (negative = purchase, positive = payment/refund).
 """
 
@@ -14,7 +18,9 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import List, Optional
 
-from ofx import Transaction, stable_fitid
+from collections import defaultdict
+
+from ofx import Transaction, raise_if_bad_rows, report_pending, stable_fitid
 
 
 EXPECTED_HEADERS = ["Posted Date", "Reference Number", "Payee", "Address", "Amount"]
@@ -49,31 +55,40 @@ def validate(csv_path: Path) -> Optional[str]:
 
 def parse(csv_path: Path) -> List[Transaction]:
     out: List[Transaction] = []
-    skipped = 0
+    pending: List[str] = []
+    problems: List[str] = []
+    no_ref_seen: dict[tuple, int] = defaultdict(int)
     with csv_path.open(encoding="utf-8-sig", newline="") as f:
         reader = csv.DictReader(f)
         for row in reader:
+            line = reader.line_num
             posted = (row.get("Posted Date") or "").strip()
+            payee = (row.get("Payee") or "").strip()
+            raw_amount = (row.get("Amount") or "").strip()
             if not posted:
-                skipped += 1
+                pending.append(f"{payee}  {raw_amount}".strip())
                 continue
             try:
                 dt = datetime.strptime(posted, "%m/%d/%Y")
             except ValueError:
-                skipped += 1
+                problems.append(f"line {line}: date '{posted}' is not MM/DD/YYYY")
                 continue
             try:
-                amount = Decimal((row.get("Amount") or "0").strip())
+                amount = Decimal(raw_amount or "0")
             except InvalidOperation:
-                skipped += 1
+                problems.append(f"line {line}: amount '{raw_amount}' is not a plain number")
                 continue
 
             ref = (row.get("Reference Number") or "").strip()
-            payee = (row.get("Payee") or "").strip()
             address = (row.get("Address") or "").strip()
 
             if not ref or ref.upper() == "TEMPRET":
-                ref = stable_fitid(posted, payee, str(amount))
+                key = (posted, payee, str(amount))
+                no_ref_seen[key] += 1
+                parts = [posted, payee, str(amount)]
+                if no_ref_seen[key] > 1:
+                    parts.append(f"#{no_ref_seen[key]}")
+                ref = stable_fitid(*parts)
 
             out.append(
                 Transaction(
@@ -84,6 +99,6 @@ def parse(csv_path: Path) -> List[Transaction]:
                     memo=address,
                 )
             )
-    if skipped:
-        print(f"[bofa-credit] Skipped {skipped} pending or unparseable rows")
+    raise_if_bad_rows("bofa-credit", problems)
+    report_pending("bofa-credit", pending)
     return out

@@ -9,26 +9,26 @@ Workflow (driven by convert.py batch mode):
      accounts.ini (full or 4+-digit suffix), validates the file body
      against the bank's expected CSV schema, and computes the canonical
      destination in the originals archive:
-            1_downloaded_bank_files/YYYYMMDD_<bank>_<type>_<digits>_(<note>).csv
+            "1_downloaded_bank_files/YYYYMMDD - <bank>_<type>_<last4>_(<note>).csv"
      where:
        YYYYMMDD - file's mtime
        <bank>   - bank token from BANKS (e.g., bofa, usaa, usbank)
        <type>   - the bank's preferred short type token (cc, ca, sa, ...)
-       <digits> - the digit run that matched
-       <note>   - the rest of the original stem with leading/trailing
-                  non-alphanumerics stripped; internal punctuation is
-                  preserved. Empty if nothing remains.
-  3. convert.py converts the file (QFX written to the root), and only
-     after the QFX is safely on disk moves the source into the archive
-     under the planned name. A file leaves the root if and only if its
-     QFX exists; failures stay put with the reason logged.
+       <last4>  - last 4 of the digit run that matched
+       <note>   - the original filename (without .csv), kept whole
+                  exactly as the bank named it.
+  3. convert.py plans and converts EVERY dropped file in memory first.
+     If any file has a problem, the problems are reported and nothing
+     on disk changes. Otherwise each QFX is written to the root and
+     only then is its source moved into the archive under the planned
+     name. A file leaves the root if and only if its QFX exists.
   4. If the destination filename already exists, append `_1`, `_2`,
-     etc. inside the parens until unique:
-            1_downloaded_bank_files/YYYYMMDD_<bank>_<type>_<digits>_(<note>_1).csv
+     etc. until unique.
 
-The archive is permanent: nothing in the pipeline ever renames,
-modifies, or deletes files under 1_downloaded_bank_files/, so an
-accidental run can never cost a re-download.
+The conversion pipeline never modifies or deletes files under
+1_downloaded_bank_files/, so an accidental run can never cost a
+re-download. (Files still carrying the pre-2026-12 name are renamed
+once to the current form — see rename_old_style_archive().)
 """
 
 from __future__ import annotations
@@ -37,7 +37,7 @@ import re
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 from accounts import (
     MIN_SUFFIX_LEN,
@@ -56,12 +56,31 @@ LEGACY_CSV_SOURCES = Path("csv_sources")
 LEGACY_DOWNLOADED = Path("downloaded")
 
 _DIGIT_RUN_RE = re.compile(r"\d+")
-_EDGE_PUNCT_RE = re.compile(r"^[^A-Za-z0-9]+|[^A-Za-z0-9]+$")
-# Canonical form already produced by a previous ingest:
-#   YYYYMMDD_<bank>_<type>_<digits>[_(<note>)]
+# Canonical name the app gives every file it keeps:
+#   "YYYYMMDD - <bank>_<type>_<last4>[_(<original filename>)][_N]"
+# The original filename may itself contain parentheses — the note runs
+# to the LAST ")" in the name.
 _CANONICAL_RE = re.compile(
-    r"(\d{8})_([a-zA-Z][a-zA-Z0-9-]*)_([a-zA-Z][a-zA-Z0-9-]*)_(\d{2,})(?:_\(([^)]*)\))?"
+    r"(\d{8}) - ([a-zA-Z][a-zA-Z0-9-]*)_([a-zA-Z][a-zA-Z0-9-]*)_(\d{2,})"
+    r"(?:_\((.*)\))?(?:_\d+)?"
 )
+# The form used before 2026-12, still understood everywhere a name is read:
+#   YYYYMMDD_<bank>_<type>_<digits>[_(<note>)]
+_OLD_CANONICAL_RE = re.compile(
+    r"(\d{8})_([a-zA-Z][a-zA-Z0-9-]*)_([a-zA-Z][a-zA-Z0-9-]*)_(\d{2,})"
+    r"(?:_\(([^)]*)\))?(?:_\d+)?"
+)
+
+
+def parse_canonical(stem: str) -> Optional[Tuple[str, str, str, str, str]]:
+    """Split a canonical filename stem (current or pre-2026-12 form)
+    into (date, bank_token, type_token, digits, note); None if `stem`
+    is in neither form. `note` is "" when absent."""
+    m = _CANONICAL_RE.fullmatch(stem) or _OLD_CANONICAL_RE.fullmatch(stem)
+    if not m:
+        return None
+    date, bank, type_, digits, note = m.groups()
+    return date, bank, type_, digits, note or ""
 
 
 class IngestError(Exception):
@@ -185,21 +204,6 @@ def _match_by_content(
     return None, None
 
 
-def _extract_note(stem: str, matched_run: str) -> str:
-    """Remove the first occurrence of `matched_run` from `stem`, then strip
-    leading and trailing non-alphanumeric characters. Internal punctuation
-    is preserved.
-
-      April2026_1234       → April2026
-      April_2026_1234      → April_2026
-      bk_download_001      → bk_download
-      1234_April2026       → April2026
-      _1234_April2026_     → April2026
-    """
-    note = stem.replace(matched_run, "", 1)
-    return _EDGE_PUNCT_RE.sub("", note)
-
-
 def build_canonical_stem(
     date: str,
     bank_token: str,
@@ -208,14 +212,19 @@ def build_canonical_stem(
     note: str,
     n: int = 0,
 ) -> str:
-    """Compose the destination filename stem (no .csv extension):
-    YYYYMMDD_<bank>_<type>_<digits>[_(<note>)]"""
-    base = f"{date}_{bank_token}_{type_token}_{digits}"
-    if n == 0:
-        return f"{base}_({note})" if note else base
+    """Compose a canonical filename stem (no extension):
+
+        "YYYYMMDD - <bank>_<type>_<last4>[_(<note>)]"
+
+    `note` is the bank's original filename, set off in parentheses and
+    otherwise untouched. `digits` is shortened to its last 4; `n` > 0
+    appends `_n` to keep names unique."""
+    stem = f"{date} - {bank_token.lower()}_{type_token.lower()}_{digits[-4:]}"
     if note:
-        return f"{base}_({note}_{n})"
-    return f"{base}_({n})"
+        stem += f"_({note})"
+    if n:
+        stem += f"_{n}"
+    return stem
 
 
 def _find_unique_dest(
@@ -225,14 +234,18 @@ def _find_unique_dest(
     type_token: str,
     digits: str,
     note: str,
+    taken: Optional[Set[Path]] = None,
 ) -> Path:
     """Return a destination Path that doesn't collide with an existing
-    file by appending `_1`, `_2`, ... inside the parens as needed."""
+    file — or with one already planned this run (`taken`) — by appending
+    `_1`, `_2`, ... as needed. The result is added to `taken`."""
     n = 0
     while True:
         stem = build_canonical_stem(date, bank_token, type_token, digits, note, n)
         candidate = target_dir / f"{stem}.csv"
-        if not candidate.exists():
+        if not candidate.exists() and (taken is None or candidate not in taken):
+            if taken is not None:
+                taken.add(candidate)
             return candidate
         n += 1
 
@@ -256,21 +269,24 @@ def plan_ingest(
     src: Path,
     rows: List[Dict[str, str]],
     archive_dir: Path = ARCHIVE_DIR,
+    taken: Optional[Set[Path]] = None,
 ) -> IngestPlan:
     """Match + validate one dropped CSV and compute its canonical
     archive destination. Raises IngestError (file stays in the root)
-    on any failure. Moves nothing — the caller converts first, then
-    archives on success."""
+    on any failure. Moves nothing — the caller plans every file first
+    and only then converts and archives. `taken` carries destinations
+    already planned in this run, so two files planned before anything
+    is moved can never be given the same archive name."""
     stem = src.stem
 
     # Already-canonical name: extract the parts directly instead of
-    # treating the date prefix and existing (note) as content to
+    # treating the date prefix and existing note as content to
     # rebuild. This makes ingest idempotent — moving a file from the
-    # archive back to the root and re-running won't stack
-    # `(...)_(...)` wrappers.
-    canon = _CANONICAL_RE.fullmatch(stem)
+    # archive back to the root and re-running won't stack date
+    # prefixes or bank/type tokens.
+    canon = parse_canonical(stem)
     if canon:
-        date_part, bank_tok, type_tok, digits, existing_note = canon.groups()
+        date_part, bank_tok, type_tok, digits, existing_note = canon
         canonical_bank = resolve_bank(bank_tok)
         if canonical_bank is None:
             raise IngestError(f"canonical filename has unknown bank token '{bank_tok}'")
@@ -296,7 +312,7 @@ def plan_ingest(
                 f"{row.get('bank')}/{row.get('account_type')}")
         _validate_body(bank_key, src)
         dest = _find_unique_dest(
-            archive_dir, date_part, bank_tok, type_tok, digits, existing_note or ""
+            archive_dir, date_part, bank_tok, type_tok, digits, existing_note or "", taken
         )
         return IngestPlan(src, dest, bank_key, qfx_account_id(row))
 
@@ -319,10 +335,10 @@ def plan_ingest(
                         f"{bank.account_type_label!r} in banks.py → "
                         f"PREFERRED_TYPE_TOKEN")
                 date = datetime.fromtimestamp(src.stat().st_mtime).strftime("%Y%m%d")
-                note = _EDGE_PUNCT_RE.sub("", stem)
+                note = stem.strip()
                 digits = row["account_number"][-4:]
                 dest = _find_unique_dest(
-                    archive_dir, date, bank.bank_token, type_token, digits, note
+                    archive_dir, date, bank.bank_token, type_token, digits, note, taken
                 )
                 return IngestPlan(src, dest, content_key, qfx_account_id(row))
             raise IngestError(
@@ -355,8 +371,30 @@ def plan_ingest(
             f"PREFERRED_TYPE_TOKEN")
 
     date = datetime.fromtimestamp(src.stat().st_mtime).strftime("%Y%m%d")
-    note = _extract_note(stem, matched_run)
+    # The bank's original filename is kept whole — nothing is parsed
+    # out of it, even when it repeats the bank or the account number.
+    note = stem.strip()
     dest = _find_unique_dest(
-        archive_dir, date, bank.bank_token, type_token, matched_run, note
+        archive_dir, date, bank.bank_token, type_token, matched_run, note, taken
     )
     return IngestPlan(src, dest, bank_key, qfx_account_id(row))
+
+
+def rename_old_style_archive(archive_dir: Path = ARCHIVE_DIR) -> int:
+    """One-time tidy: give archived CSVs still named in the pre-2026-12
+    form (YYYYMMDD_<bank>_<type>_<digits>_(<note>).csv) the current
+    "YYYYMMDD - <bank>_<type>_<last4>_(<note>).csv" name. Contents are
+    untouched and nothing is overwritten. Returns the count renamed."""
+    if not archive_dir.is_dir():
+        return 0
+    renamed = 0
+    for p in sorted(archive_dir.iterdir()):
+        if not (p.is_file() and p.suffix.lower() == ".csv"):
+            continue
+        m = _OLD_CANONICAL_RE.fullmatch(p.stem)
+        if not m:
+            continue
+        date, bank, type_, digits, note = m.groups()
+        p.rename(_find_unique_dest(archive_dir, date, bank, type_, digits, note or ""))
+        renamed += 1
+    return renamed

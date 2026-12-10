@@ -199,6 +199,62 @@ def load_accounts(path: Path = DEFAULT_PATH) -> List[Dict[str, str]]:
     return rows
 
 
+def _describe_row(row: Dict[str, str]) -> str:
+    num = row.get("account_number", "")
+    tail = f"ending {num[-4:]}" if len(num) > 4 else num
+    return f"{row.get('bank', '')!r}, {row.get('account_type', '')!r}, {tail}"
+
+
+def validate_accounts(rows: List[Dict[str, str]], banks) -> List[str]:
+    """Check the loaded accounts.ini rows for mistakes that would
+    otherwise only surface as a file that mysteriously won't convert.
+    Returns a list of plain-language problems (empty = all good)."""
+    from banks import known_account_type_tokens  # local: keep imports light
+
+    problems: List[str] = []
+    owners: Dict[str, int] = {}
+    for idx, row in enumerate(rows):
+        desc = _describe_row(row)
+        bank_ok = resolve_bank(row.get("bank", "")) is not None
+        type_ok = resolve_account_type(row.get("account_type", "")) is not None
+        if not bank_ok:
+            known = ", ".join(sorted({b.bank_label for b in banks.values()}))
+            problems.append(
+                f"row ({desc}): bank name {row.get('bank', '')!r} is not "
+                f"recognised — check the spelling. Supported: {known}"
+            )
+        if not type_ok:
+            problems.append(
+                f"row ({desc}): account type {row.get('account_type', '')!r} "
+                f"is not recognised. Allowed: "
+                f"{', '.join(known_account_type_tokens())}"
+            )
+        if bank_ok and type_ok and bank_key_for(row, banks) is None:
+            problems.append(
+                f"row ({desc}): there is no converter for "
+                f"{row.get('bank')} {row.get('account_type')} accounts yet"
+            )
+        for label, num in (
+            ("Account Number", row.get("account_number", "")),
+            ("Previous Account Number", row.get("previous_account_number", "")),
+        ):
+            if not num:
+                continue
+            if len(num) < MIN_SUFFIX_LEN:
+                problems.append(
+                    f"row ({desc}): {label} '{num}' is too short — use at "
+                    f"least the last {MIN_SUFFIX_LEN} digits"
+                )
+            if num in owners and owners[num] != idx:
+                problems.append(
+                    f"row ({desc}): {label} ending {num[-4:]} is also used "
+                    f"by row ({_describe_row(rows[owners[num]])}) — each "
+                    f"number may belong to only one row"
+                )
+            owners.setdefault(num, idx)
+    return problems
+
+
 def _matchable_numbers(row: Dict[str, str]) -> List[str]:
     """The account numbers a row can be identified by: the current
     Account Number, plus the Previous Account Number when set."""

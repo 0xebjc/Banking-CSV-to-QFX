@@ -5,20 +5,26 @@ Everything happens in the app's own folder — drop bank CSVs next to
 convert.py (or the .exe) and run. No setup step: the working folders
 are created on demand.
 
-Per batch run:
-  1. Any .qfx already in the root (from a previous run) is moved into
-     2_qfx_backup_files/ so the root only ever shows the latest results.
-  2. Each .csv in the root is matched to an account, validated, and
-     converted; the fresh .qfx is written to the root under the
-     canonical name.
-  3. Only after the QFX is safely on disk is the source CSV moved into
-     1_downloaded_bank_files/ under the canonical name — so a file
-     leaves the root if and only if it converted. Nothing is ever
-     deleted; an accidental run can't cost a re-download.
-  4. Files that fail stay in the root and are reported in
-     logs/<timestamp>_run_errors.log.
+Per batch run (all-or-nothing):
+  1. accounts.ini is checked; any mistake in it stops the run.
+  2. EVERY .csv in the root is matched to an account, validated, and
+     converted in memory. Nothing on disk is touched yet.
+  3. If any file has a problem (no account match, wrong format, a row
+     that can't be read), every problem is printed and written to
+     logs/<timestamp>_run_errors.log, and NO files are written or
+     moved. Fix or remove the reported files and run again.
+  4. Otherwise: any .qfx already in the root (from a previous run) is
+     moved into its account's subfolder of 2_qfx_backup_files/, each
+     fresh .qfx is written to the root as
+     "YYYYMMDD - <bank>_<type>_<last4>[_(<original name>)].qfx", and only
+     after its QFX is safely on disk is the source CSV moved into
+     1_downloaded_bank_files/ under the same name (.csv).
+     Nothing is ever deleted; an accidental run can't cost a
+     re-download.
 
-Canonical filename convention:  YYYYMMDD_<bank>_<type>_<digits>[_(<note>)].csv
+Canonical filename convention:  "YYYYMMDD - <bank>_<type>_<last4>[_(<note>)].csv"
+(the pre-2026-12 form YYYYMMDD_<bank>_<type>_<digits>[_(<note>)].csv is
+still read everywhere; archived files in that form are renamed once)
 
   20260507_bofa_cc_1234.csv               # BofA Credit Card, last-4
   20260507_bofa_credit-card_1234.csv      # same, canonical type token
@@ -58,10 +64,10 @@ from __future__ import annotations
 import argparse
 import re
 import sys
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import List, Optional, Set, Tuple
 
 from accounts import (
     DEFAULT_PATH as ACCOUNTS_PATH,
@@ -69,6 +75,7 @@ from accounts import (
     find_matching_rows,
     load_accounts,
     qfx_account_id,
+    validate_accounts,
 )
 from banks import (
     BANKS,
@@ -79,11 +86,14 @@ from banks import (
 )
 from intake import (
     ARCHIVE_DIR,
+    build_canonical_stem,
     INBOX_DIR,
     IngestError,
     drain_dir,
     migrate_legacy_dirs,
+    parse_canonical,
     plan_ingest,
+    rename_old_style_archive,
 )
 from ofx import write_qfx
 
@@ -97,8 +107,9 @@ class ResolutionError(Exception):
     """A single CSV could not be matched to an accounts.ini row.
 
     Multi-file modes (batch, --rebuild) catch these per-file, accumulate
-    them, and write a run log at the end. Single-file mode (`-f`)
-    re-raises as SystemExit so the user gets a fail-fast error.
+    them, and — if there are any — report them all and change nothing.
+    Single-file mode (`-f`) re-raises as SystemExit so the user gets a
+    fail-fast error.
     """
 
 
@@ -119,46 +130,56 @@ def _list_banks() -> None:
         print(f"  {key:<{width}}  {bank.display_name}  (token: {bank.bank_token})")
 
 
-# Filename: YYYYMMDD_<bank-token>_<type-token>_<digits>[_(<note>)].csv
-#
-# Strict format:
-#   - MUST start with an 8-digit date (YYYYMMDD)
-#   - Then _<bank-token>_<type-token>_<digits>
-#   - Optional _(<note>) postfix annotating the export window
-#     (e.g. "current", "last-30-days", "30-60-days-back"). Any text other
-#     than `)` is allowed inside the parens. The note is preserved
-#     through to the output .qfx filename but does not affect matching.
-# Used with re.fullmatch so any extra text rejects the filename.
-_FILENAME_RE = re.compile(
-    r"\d{8}_([a-zA-Z][a-zA-Z0-9-]*)_([a-zA-Z][a-zA-Z0-9-]*)_(\d{2,})(?:_\([^)]*\))?"
-)
-
-
 def _parse_filename(
     name: str,
 ) -> Tuple[Optional[str], Optional[str], Optional[str]]:
     """Return (bank_token, account_type_token, digits) or (None, None, None)
-    on no match. The filename stem must fully match
-    YYYYMMDD_<bank>_<type>_<digits>[_(<note>)]."""
-    m = _FILENAME_RE.fullmatch(Path(name).stem)
-    if m:
-        return m.group(1), m.group(2), m.group(3)
+    on no match. The filename stem must be a full canonical name:
+
+        "YYYYMMDD - <bank>_<type>_<digits>[_(<note>)]"
+
+    (the pre-2026-12 form YYYYMMDD_<bank>_<type>_<digits>[_(<note>)] is
+    still accepted). The note annotates the export window and does not
+    affect matching."""
+    parts = parse_canonical(Path(name).stem)
+    if parts:
+        return parts[1], parts[2], parts[3]
     return None, None, None
+
+
+@dataclass(frozen=True)
+class _Job:
+    """One fully-prepared conversion: the QFX text is already built in
+    memory, so the write phase cannot hit a matching/parsing error."""
+    src: Path
+    out: Path                 # where the QFX goes
+    qfx: str                  # complete QFX file contents
+    txn_count: int
+    archive_dest: Optional[Path] = None   # where src moves afterwards (batch only)
+
+
+def _build_qfx(csv_path: Path, bank: Bank, acct_id: str) -> Tuple[str, int]:
+    """Parse the CSV and render the QFX text. Touches nothing on disk."""
+    txns = bank.parser(csv_path)
+    if not txns:
+        raise ResolutionError(f"parser produced no transactions from {csv_path}")
+    account = replace(bank.defaults, acct_id=acct_id)
+    return write_qfx(account, txns), len(txns)
+
+
+def _write_job(job: _Job) -> None:
+    job.out.parent.mkdir(parents=True, exist_ok=True)
+    job.out.write_text(job.qfx, encoding="ascii", newline="")
+    print(f"  {job.src}  →  {job.out}  ({job.txn_count} txns)")
 
 
 def _convert_one(
     csv_path: Path, bank: Bank, acct_id: str, output: Optional[Path] = None
 ) -> int:
-    txns = bank.parser(csv_path)
-    if not txns:
-        raise ResolutionError(f"parser produced no transactions from {csv_path}")
-    account = replace(bank.defaults, acct_id=acct_id)
+    qfx, n = _build_qfx(csv_path, bank, acct_id)
     out = output if output is not None else csv_path.with_suffix(".qfx")
-    out.parent.mkdir(parents=True, exist_ok=True)
-    qfx = write_qfx(account, txns)
-    out.write_text(qfx, encoding="ascii", newline="")
-    print(f"  {csv_path}  →  {out}  ({len(txns)} txns)")
-    return len(txns)
+    _write_job(_Job(csv_path, out, qfx, n))
+    return n
 
 
 def _resolve_via_filename(csv_path: Path, rows: List[dict]) -> Tuple[str, str]:
@@ -173,8 +194,8 @@ def _resolve_via_filename(csv_path: Path, rows: List[dict]) -> Tuple[str, str]:
     if not bank_tok or not type_tok or not digits:
         raise ResolutionError(
             f"filename does not match "
-            f"YYYYMMDD_<bank>_<type>_<digits>[_(<note>)].csv "
-            f"(e.g. 20260507_bofa_cc_1234.csv) — the 8-digit date, bank "
+            f"'YYYYMMDD - <bank>_<type>_<digits>[_(<note>)].csv' "
+            f"(e.g. '20260507 - bofa_cc_1234.csv') — the 8-digit date, bank "
             f"token, type token, and digits are all required"
         )
 
@@ -252,7 +273,7 @@ def _write_error_log(errors: List[Tuple[Path, str]]) -> Optional[Path]:
     log_path = LOG_DIR / f"{ts}_run_errors.log"
     with log_path.open("w", encoding="utf-8") as f:
         f.write(f"csv_to_qfx run errors — {ts}\n")
-        f.write(f"{len(errors)} file(s) did not convert\n")
+        f.write(f"{len(errors)} file(s) had problems\n")
         f.write("=" * 70 + "\n\n")
         for path, reason in errors:
             f.write(f"{path}\n  {reason}\n\n")
@@ -278,44 +299,114 @@ def _purge_old_logs(today_yyyymmdd: str) -> int:
     return deleted
 
 
-def _print_summary(errors: List[Tuple[Path, str]], log_path: Optional[Path]) -> None:
+def _report_problems(
+    errors: List[Tuple[Path, str]], ready: int, changed: bool
+) -> None:
+    """Print every problem, then a one-line summary pointing at the log.
+    `ready` = files that were fine; `changed` = whether the write phase
+    ran (False = the run stopped before touching any file)."""
     if not errors:
         return
     n = len(errors)
     plural = "s" if n != 1 else ""
-    sys.stdout.flush()  # let the conversion lines + Done: print first
+    sys.stdout.flush()
+    print()
+    for path, reason in errors:
+        print(f"  ✗ {path.name}: {reason}")
+    log_path = _write_error_log(errors)
+    if changed:
+        print(f"\n{n} file{plural} did not convert — see {log_path}")
+        return
+    if ready:
+        print(
+            f"  ({ready} other file{'s' if ready != 1 else ''} had no "
+            f"problems and will convert once the above is fixed.)"
+        )
     print(
-        f"\n{n} file{plural} did not convert "
-        f"(naming incorrect or account lookup had no match) — "
-        f"see {log_path}"
+        f"\n{n} file{plural} did not convert, so NOTHING was converted "
+        f"or moved. Fix or remove the file{plural} listed above and run "
+        f"again — see {log_path}"
     )
 
 
+def _qfx_out_for(csv_name: str, taken: Set[Path]) -> Path:
+    """Root-level QFX path for a canonically-named CSV: the same
+    "YYYYMMDD - <bank>_<type>_<last4>[_(<note>)]" name with .qfx. Two CSVs
+    whose names shorten alike (e.g. old-style full number vs last 4)
+    get `_1`, `_2`, ... so neither overwrites the other. Reserved in
+    `taken`."""
+    stem = Path(csv_name).stem
+    parts = parse_canonical(stem)
+    if parts:
+        stem = build_canonical_stem(*parts)
+    out = INBOX_DIR / f"{stem}.qfx"
+    n = 1
+    while out in taken:
+        out = INBOX_DIR / f"{stem}_{n}.qfx"
+        n += 1
+    taken.add(out)
+    return out
+
+
+def _backup_dest(name: str) -> Path:
+    """Where a QFX called `name` belongs in the backup folder:
+
+        2_qfx_backup_files/<bank>_<type>_<last4>/<same name>
+
+    One subfolder per account; the file keeps its
+    "YYYYMMDD - <bank>_<type>_<last4>[_(<original name>)].qfx" name. A QFX
+    still carrying the pre-2026-12 name is renamed to that form on the
+    way. A name already taken gets `_1`, `_2`, ... A QFX whose name the
+    app doesn't recognise stays directly in the backup folder under its
+    own name. Never returns an existing path."""
+    path = Path(name)
+    parts = parse_canonical(path.stem)
+    if parts:
+        _date, bank, type_, digits, _note = parts
+        folder = QFX_BACKUP_DIR / f"{bank.lower()}_{type_.lower()}_{digits[-4:]}"
+        stem = build_canonical_stem(*parts)
+    else:
+        folder, stem = QFX_BACKUP_DIR, path.stem
+    dest = folder / f"{stem}{path.suffix.lower()}"
+    n = 1
+    while dest.exists():
+        dest = folder / f"{stem}_{n}{path.suffix.lower()}"
+        n += 1
+    return dest
+
+
 def _backup_previous_qfx() -> int:
-    """Move every .qfx sitting in the root into 2_qfx_backup_files/ so
-    the root only shows the results of the run about to happen. Nothing
-    is deleted — an accidental run just tidies. Returns the count moved."""
+    """Move every .qfx sitting in the root into its per-account
+    subfolder of 2_qfx_backup_files/ (see _backup_dest) so the root only
+    shows the results of the run about to happen. Recognisable QFX left
+    loose in the backup folder by older versions are filed into their
+    subfolders at the same time. Nothing is deleted — an accidental run
+    just tidies. Returns the count moved out of the root."""
+    def qfx_in(folder: Path) -> List[Path]:
+        if not folder.is_dir():
+            return []
+        return sorted(
+            p for p in folder.iterdir()
+            if p.is_file() and p.suffix.lower() == ".qfx"
+        )
+
+    loose = [p for p in qfx_in(QFX_BACKUP_DIR) if parse_canonical(p.stem)]
     moved = 0
-    for p in sorted(INBOX_DIR.iterdir()):
-        if not (p.is_file() and p.suffix.lower() == ".qfx"):
-            continue
-        QFX_BACKUP_DIR.mkdir(parents=True, exist_ok=True)
-        dest = QFX_BACKUP_DIR / p.name
-        n = 1
-        while dest.exists():
-            dest = QFX_BACKUP_DIR / f"{p.stem}_{n}{p.suffix}"
-            n += 1
+    for p in loose + qfx_in(INBOX_DIR):
+        dest = _backup_dest(p.name)
+        dest.parent.mkdir(parents=True, exist_ok=True)
         p.rename(dest)
-        moved += 1
+        if p.parent != QFX_BACKUP_DIR:
+            moved += 1
     return moved
 
 
 def _batch_prologue() -> None:
-    """Shared start-of-run housekeeping for batch and rebuild modes:
-    migrate the pre-2026-08 folder layout, sweep the root's previous
-    QFX into the backup folder, and clear stale log files from previous
-    days (same-day runs accumulate; the first run of a new day clears
-    everything older)."""
+    """Start-of-run housekeeping for batch and rebuild modes, done
+    BEFORE planning: migrate the pre-2026-08 folder layout (so legacy
+    pending files are part of this run) and clear the app's own stale
+    log files from previous days. Bank files and QFX are not touched
+    here — see _sweep_previous_qfx()."""
     archived, pending = migrate_legacy_dirs()
     if archived:
         print(f"Migrated {archived} archived file(s) from csv_sources/ to {ARCHIVE_DIR}/")
@@ -325,97 +416,136 @@ def _batch_prologue() -> None:
     if legacy_qfx:
         print(f"Migrated {legacy_qfx} QFX file(s) from {LEGACY_OUTPUT}/ to {QFX_BACKUP_DIR}/")
 
-    backed_up = _backup_previous_qfx()
-    if backed_up:
-        print(f"Moved {backed_up} previous QFX file(s) to {QFX_BACKUP_DIR}/")
-
     purged = _purge_old_logs(datetime.now().strftime("%Y%m%d"))
     if purged:
         print(f"Cleared {purged} log file(s) from previous days")
 
 
+def _sweep_previous_qfx() -> None:
+    """Start of the write phase — only reached when every file planned
+    cleanly: move the previous run's QFX out of the root."""
+    backed_up = _backup_previous_qfx()
+    if backed_up:
+        print(f"Moved {backed_up} previous QFX file(s) to {QFX_BACKUP_DIR}/")
+    renamed = rename_old_style_archive()
+    if renamed:
+        print(
+            f"Renamed {renamed} saved download(s) in {ARCHIVE_DIR}/ to the "
+            f"'YYYYMMDD - ' naming"
+        )
+
+
+def _prepare(
+    csv_path: Path, bank: Bank, acct_id: str, out: Path,
+    archive_dest: Optional[Path], errors: List[Tuple[Path, str]],
+) -> Optional[_Job]:
+    """Build one job in memory; on failure record the reason and return
+    None."""
+    try:
+        qfx, n = _build_qfx(csv_path, bank, acct_id)
+    except ResolutionError as e:
+        errors.append((csv_path, str(e)))
+    except Exception as e:
+        errors.append((csv_path, f"could not read the file: {e}"))
+    else:
+        return _Job(csv_path, out, qfx, n, archive_dest)
+    return None
+
+
+def _execute(jobs: List[_Job], errors: List[Tuple[Path, str]]) -> int:
+    """Shared tail of batch and rebuild. If planning found any problem,
+    report and change nothing; otherwise write every QFX and archive
+    its source."""
+    if errors:
+        _report_problems(errors, ready=len(jobs), changed=False)
+        return 1
+
+    _sweep_previous_qfx()
+    write_errors: List[Tuple[Path, str]] = []
+    converted = 0
+    txn_total = 0
+    for job in jobs:
+        try:
+            _write_job(job)
+        except OSError as e:
+            write_errors.append((job.src, f"could not write {job.out}: {e}"))
+            continue
+        converted += 1
+        txn_total += job.txn_count
+        if job.archive_dest is None:
+            continue
+        # Archive only after the QFX is safely on disk.
+        try:
+            job.archive_dest.parent.mkdir(parents=True, exist_ok=True)
+            job.src.rename(job.archive_dest)
+        except OSError as e:
+            write_errors.append((job.src, f"converted, but could not archive: {e}"))
+
+    print(f"\nDone: {converted} file(s) converted, {txn_total} transactions.")
+    _report_problems(write_errors, ready=0, changed=True)
+    return 1 if write_errors else 0
+
+
 def _run_batch(rows: List[dict], output_override: Optional[Path]) -> int:
-    """For each CSV in the root: plan (match + validate), convert to a
-    root-level QFX, then move the source into 1_downloaded_bank_files/
-    under its canonical name. Any failure leaves the file in the root
-    and logs the reason — a file leaves the root iff its QFX exists.
+    """All-or-nothing: plan (match + validate + parse) EVERY CSV in the
+    root in memory first. Any problem → report them all and change
+    nothing. Otherwise write each QFX to the root, then move its source
+    into 1_downloaded_bank_files/ under its canonical name.
 
     Files already in the archive are NOT reconverted (use --rebuild for
     that), so the root only gains this run's results.
     """
     _batch_prologue()
 
-    all_errors: List[Tuple[Path, str]] = []
-    converted = 0
-    txn_total = 0
+    errors: List[Tuple[Path, str]] = []
+    jobs: List[_Job] = []
+    taken: Set[Path] = set()
+    outs: Set[Path] = set()
 
     for csv_path in _list_csv_files(INBOX_DIR):
         try:
-            plan = plan_ingest(csv_path, rows)
+            plan = plan_ingest(csv_path, rows, taken=taken)
         except IngestError as e:
-            all_errors.append((csv_path, str(e)))
+            errors.append((csv_path, str(e)))
             continue
-        bank = BANKS[plan.bank_key]
         out = output_override
         if out is None:
-            out = INBOX_DIR / plan.dest.with_suffix(".qfx").name
-        try:
-            n = _convert_one(csv_path, bank, plan.account_number, out)
-        except ResolutionError as e:
-            all_errors.append((csv_path, str(e)))
-            continue
-        except Exception as e:
-            all_errors.append((csv_path, f"parser/writer failed: {e}"))
-            continue
-        converted += 1
-        txn_total += n
-        # Archive only after the QFX is safely on disk.
-        try:
-            ARCHIVE_DIR.mkdir(parents=True, exist_ok=True)
-            csv_path.rename(plan.dest)
-        except OSError as e:
-            all_errors.append((csv_path, f"converted, but could not archive: {e}"))
+            out = _qfx_out_for(plan.dest.name, outs)
+        job = _prepare(
+            csv_path, BANKS[plan.bank_key], plan.account_number, out,
+            plan.dest, errors,
+        )
+        if job:
+            jobs.append(job)
 
-    print(f"\nDone: {converted} file(s) converted, {txn_total} transactions.")
-    log_path = _write_error_log(all_errors)
-    _print_summary(all_errors, log_path)
-    return 1 if all_errors else 0
+    return _execute(jobs, errors)
 
 
 def _run_rebuild(rows: List[dict], output_override: Optional[Path]) -> int:
     """Regenerate a root-level QFX for every CSV in the archive.
     Conversion is deterministic (same CSV → same FITIDs), so this
     reproduces the full output set at any time. The archive itself is
-    never modified."""
+    never modified. All-or-nothing, like batch mode."""
     _batch_prologue()
 
-    all_errors: List[Tuple[Path, str]] = []
-    converted = 0
-    txn_total = 0
+    errors: List[Tuple[Path, str]] = []
+    jobs: List[_Job] = []
+    outs: Set[Path] = set()
 
     for csv_path in _list_csv_files(ARCHIVE_DIR):
         try:
             full_acct, bank_key = _resolve_via_filename(csv_path, rows)
         except ResolutionError as e:
-            all_errors.append((csv_path, str(e)))
+            errors.append((csv_path, str(e)))
             continue
-        bank = BANKS[bank_key]
         out = output_override
         if out is None:
-            out = INBOX_DIR / csv_path.with_suffix(".qfx").name
-        try:
-            n = _convert_one(csv_path, bank, full_acct, out)
-            converted += 1
-            txn_total += n
-        except ResolutionError as e:
-            all_errors.append((csv_path, str(e)))
-        except Exception as e:
-            all_errors.append((csv_path, f"parser/writer failed: {e}"))
+            out = _qfx_out_for(csv_path.name, outs)
+        job = _prepare(csv_path, BANKS[bank_key], full_acct, out, None, errors)
+        if job:
+            jobs.append(job)
 
-    print(f"\nDone: {converted} file(s) converted, {txn_total} transactions.")
-    log_path = _write_error_log(all_errors)
-    _print_summary(all_errors, log_path)
-    return 1 if all_errors else 0
+    return _execute(jobs, errors)
 
 
 def _run_single_file(
@@ -442,7 +572,7 @@ def _run_single_file(
     print(f"-f: {bank.display_name} (acct {full_acct})")
     try:
         _convert_one(file_path, bank, full_acct, out)
-    except ResolutionError as e:
+    except (ResolutionError, ValueError) as e:
         raise SystemExit(f"{file_path}: {e}")
     return 0
 
@@ -459,8 +589,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         description=(
             "Convert bank CSV exports to QFX. With no arguments, converts every "
             "CSV in the current folder, writes the QFX beside it, and archives "
-            "the source into 1_downloaded_bank_files/. Bad files stay put and "
-            "are logged to logs/<timestamp>_run_errors.log."
+            "the source into 1_downloaded_bank_files/. All-or-nothing: if any "
+            "file has a problem, every problem is reported (and logged to "
+            "logs/<timestamp>_run_errors.log) and no files are changed."
         ),
     )
     p.add_argument(
@@ -490,6 +621,14 @@ def main(argv: Optional[List[str]] = None) -> int:
             f"accounts.ini is missing or empty. Copy "
             f"{ACCOUNTS_PATH}.template to {ACCOUNTS_PATH} and populate it "
             f"before running batch mode."
+        )
+
+    ini_problems = validate_accounts(rows, BANKS)
+    if ini_problems:
+        raise SystemExit(
+            f"{ACCOUNTS_PATH} has {len(ini_problems)} problem(s) — fix "
+            f"them and run again (nothing was changed):\n"
+            + "\n".join(f"  - {m}" for m in ini_problems)
         )
 
     if args.file:

@@ -49,15 +49,17 @@ python convert.py --list
 
 Each run:
 
-1. Any `.qfx` left in the folder from a previous run is moved into
+1. `accounts.ini` and every dropped `.csv` are checked first: each file
+   is matched to an account, validated, and converted in memory. If
+   anything is wrong, the problems are listed and **nothing is
+   changed** (see below).
+2. Any `.qfx` left in the folder from a previous run is moved into
    `2_qfx_backup_files/` — never deleted, just tidied out of the way.
-2. Each dropped `.csv` is matched to an account, validated, and
-   converted; the fresh `.qfx` appears **right in the same folder**.
-3. Only after the QFX is safely written is the source CSV moved into
+3. The fresh `.qfx` files appear **right in the same folder**.
+4. Only after its QFX is safely written is each source CSV moved into
    `1_downloaded_bank_files/` under its canonical name. A file leaves
-   the folder **if and only if** it converted — failures stay put, so
-   nothing ever silently disappears, and an accidental run never costs
-   a re-download.
+   the folder **if and only if** it converted, so nothing ever silently
+   disappears, and an accidental run never costs a re-download.
 
 ### What filenames work
 
@@ -84,18 +86,28 @@ After a successful run, each becomes:
 
 ```
 April2026_1234.csv
-    → 20260507_bofa_cc_1234_(April2026).qfx                          (in the app folder)
-    → 1_downloaded_bank_files/20260507_bofa_cc_1234_(April2026).csv  (original, kept forever)
+    → 20260507 - bofa_cc_1234_(April2026_1234).qfx                          (in the app folder)
+    → 1_downloaded_bank_files/20260507 - bofa_cc_1234_(April2026_1234).csv  (original bank file)
 ```
 
 The date prefix (`20260507`) comes from the file's modification time.
-Anything left over from the original name (e.g. `April2026`) becomes the
-`(<note>)` postfix. Header validation also runs before converting — a
+The bank's original filename is kept whole at the end of the new name
+(nothing is parsed out of it). Header validation also runs before converting — a
 file whose contents don't match the bank's expected CSV schema is
 rejected even if the filename matches.
 
-Files that **don't** convert stay in the folder and are reported in
-`logs/<timestamp>_run_errors.log`. Common reasons:
+A run is **all-or-nothing**. Every file is matched, checked and converted
+in memory first; if **any** file has a problem, every problem is listed
+on screen (and in `logs/<timestamp>_run_errors.log`) and **no files are
+written or moved** — not even the good ones. Fix or remove the reported
+file and run again. `accounts.ini` is checked the same way at the start
+of every run (misspelled bank, unknown account type, number shorter than
+4 digits, the same number on two rows).
+
+Rows the bank marks as pending are skipped and listed in the run output.
+Any other row that can't be read (bad date, an amount that isn't a plain
+number) fails its file rather than being dropped. Common reasons a file
+is rejected:
 
 - No digit run of 4+ characters in the filename
 - Digits don't match any account in `accounts.ini`
@@ -105,10 +117,16 @@ Files that **don't** convert stay in the folder and are reported in
   (e.g. the bank changed their export format)
 
 `1_downloaded_bank_files/` is a permanent archive — nothing in the
-pipeline ever renames, modifies, or deletes anything in it, and
+conversion pipeline ever renames, modifies, or deletes anything in it
+(the only way to empty it is the GUI's **Delete Downloads** button,
+which asks for confirmation first and leaves all QFX files alone), and
 `python convert.py --rebuild` can regenerate every QFX from it at any
-time. `2_qfx_backup_files/` holds superseded outputs; it's the only
-folder that's safe to empty (the GUI has a button for exactly that).
+time. `2_qfx_backup_files/` holds superseded outputs, one subfolder per
+account, named date, then bank, type, last 4 digits and the bank's
+original filename (`bofa_cc_1234/20260507 - bofa_cc_1234_(April2026_1234).qfx`;
+a name already taken gets `_1`); it's always safe
+to empty by hand (the GUI's **Open Backups** button opens it) — the app
+never deletes anything in it.
 
 > Upgrading from an older version? The first run automatically folds the
 > old `downloaded/`, `csv_sources/`, and `qfx_converted_output/` folders
@@ -155,13 +173,19 @@ Bank of America,Credit Card,5000 6666 7777 8888,4111 2222 3333 4444
 
 ## Filename convention
 
-`YYYYMMDD_<bank>_<type>_<digits>[_(<note>)].csv`
+Every file the app keeps — fresh QFX, QFX backups, saved bank downloads —
+is named date first, then a space, a dash and a space:
 
-| Filename | Bank | Type | Account suffix |
+`YYYYMMDD - <bank>_<type>_<last4>[_(<original name>)].csv` / `.qfx`
+
+| Filename | Bank | Type | Rest |
 | --- | --- | --- | --- |
-| `20260507_bofa_cc_1234.csv` | bofa | cc | last-4 |
-| `20260507_usaa_sa_75678.csv` | usaa | sa | last-5 |
-| `20260507_usbank_ca_9876_(current).csv` | usbank | ca | with note |
+| `20260507 - bofa_cc_1234.csv` | bofa | cc | last 4 |
+| `20260507 - usaa_sa_5678_(bk_download_99988875678).csv` | usaa | sa | bank's own filename, kept whole |
+| `20260507 - usbank_ca_9876_(current).qfx` | usbank | ca | with note |
+
+Files named the older way (`20260507_bofa_cc_1234_(April2026).csv`) are
+still read, and are renamed to this form on the next successful run.
 
 Account suffix matching is right-aligned only (4+ digits). Re-importing the
 same CSV produces the same `<FITID>` values, so YNAB de-duplicates correctly.
@@ -217,6 +241,7 @@ Banking-CSV-to-QFX/
 ├── <drop bank CSVs here>       ← fresh .qfx files appear here too
 ├── 1_downloaded_bank_files/    ← originals, kept forever (auto-created)
 └── 2_qfx_backup_files/         ← previous runs' QFX (auto-created)
+    └── bofa_cc_1234/           ← one subfolder per account
 ```
 
 ### Refreshing the vendored wheels

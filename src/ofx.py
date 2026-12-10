@@ -41,15 +41,61 @@ class AccountInfo:
     currency: str = "USD"
 
 
-def _ascii(s: str) -> str:
-    """OFX 1.0.2 with USASCII/CP1252 — strip diacritics and drop chars that would break SGML."""
-    s = unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode("ascii")
+class ParseError(ValueError):
+    """A bank CSV has rows the parser cannot turn into transactions
+    (bad date, bad amount). Raised instead of silently dropping the
+    rows — a missing transaction is the worst failure for a budget."""
+
+
+def raise_if_bad_rows(tag: str, problems: list) -> None:
+    """Shared parser epilogue: fail the whole file when any row was
+    unreadable, naming every offending line."""
+    if problems:
+        n = len(problems)
+        raise ParseError(
+            f"[{tag}] {n} row{'s' if n != 1 else ''} could not be read: "
+            + "; ".join(problems)
+        )
+
+
+def report_pending(tag: str, pending: list) -> None:
+    """Shared parser epilogue: list every row skipped because the bank
+    marks it pending / not yet posted (normal — it shows up in a later
+    export once it posts)."""
+    if pending:
+        print(f"[{tag}] Skipped {len(pending)} pending rows")
+        for desc in pending:
+            print(f"      pending: {desc}")
+
+
+def _plain_ascii(s: str) -> str:
+    """OFX 1.0.2 with USASCII/CP1252 — strip diacritics and non-ASCII."""
+    return unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode("ascii")
+
+
+def _escape(s: str) -> str:
     # SGML reserved characters
     return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
+def _ascii(s: str) -> str:
+    """ASCII-fold, then escape the characters that would break SGML."""
+    return _escape(_plain_ascii(s))
+
+
 def _truncate(s: str, n: int) -> str:
     return s if len(s) <= n else s[:n]
+
+
+def _escaped_within(s: str, n: int) -> str:
+    """Escape `s`, shortened so the ESCAPED text is at most `n` chars
+    and no entity is cut in half ("&am"). Counting the escaped length is
+    the conservative reading of the OFX 1.0.2 limit: the field on disk
+    never exceeds what older importers were built for."""
+    s = _truncate(s, n)
+    while len(_escape(s)) > n:
+        s = s[:-1]
+    return _escape(s)
 
 
 def _fmt_dt(dt: datetime) -> str:
@@ -156,7 +202,7 @@ def write_qfx(
         a(f"<FITID>{_ascii(t.fitid)}")
         if t.check_num:
             a(f"<CHECKNUM>{_ascii(t.check_num)}")
-        a(f"<NAME>{_truncate(_ascii(t.name), NAME_MAX)}")
+        a(f"<NAME>{_escaped_within(_plain_ascii(t.name), NAME_MAX)}")
         if t.memo:
             a(f"<MEMO>{_ascii(t.memo)}")
         a("</STMTTRN>")

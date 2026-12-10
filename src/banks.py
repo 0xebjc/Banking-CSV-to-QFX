@@ -1,7 +1,7 @@
 """Bank registry — maps a CLI key to its parser and FI metadata.
 
-Filename convention: YYYYMMDD_<bank>_<type>_<digits>[_(<note>)].csv
-                  →  YYYYMMDD_<bank>_<type>_<digits>[_(<note>)].qfx
+Filename convention: "YYYYMMDD - <bank>_<type>_<last4>[_(<note>)].csv"
+                  →  "YYYYMMDD - <bank>_<type>_<last4>[_(<note>)].qfx"
 
 Both source and output directories are flat — the bank and account type
 both live in the filename as short tokens (`bofa`, `usaa`, `usbank` /
@@ -112,7 +112,7 @@ def known_account_type_tokens() -> list[str]:
 # ---------------------------------------------------------------------------
 # Preferred short token per canonical Account Type — used by the ingest
 # pipeline (intake.py) when renaming a downloaded CSV into the canonical
-# YYYYMMDD_<token>_<digits>_(<note>).csv form. Many aliases may map to the
+# "YYYYMMDD - <bank>_<token>_<last4>_(<note>).csv" form. Many aliases may map to the
 # same canonical type; this picks the one to use for output filenames.
 # ---------------------------------------------------------------------------
 PREFERRED_TYPE_TOKEN: dict[str, str] = {
