@@ -24,7 +24,7 @@ if "%PYTHON%"=="" (
     exit /b 1
 )
 
-%PYTHON% app.py
+%PYTHON% src\app.py
 if errorlevel 1 (
     echo.
     echo App exited with an error. Make sure Python 3.11+ is installed.

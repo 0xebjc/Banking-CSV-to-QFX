@@ -77,9 +77,9 @@ echo =========================================================
 echo  Build complete: dist\BankingCSVtoQFX.exe
 echo =========================================================
 echo.
-echo  Copy dist\BankingCSVtoQFX.exe alongside your accounts.ini,
-echo  downloaded\, csv_sources\, and qfx_converted_output\ onto
-echo  a thumb drive. Double-click the .exe to launch the GUI.
+echo  Copy dist\BankingCSVtoQFX.exe (plus accounts.ini if you have
+echo  one) onto a thumb drive. Double-click the .exe to launch the
+echo  GUI - it creates everything else it needs on first run.
 echo.
 exit /b 0
 

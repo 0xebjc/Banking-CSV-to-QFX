@@ -9,7 +9,10 @@ before pointing at this one.
 
 CSV columns: Date, Description, Original Description, Category, Amount, Status
 - Date is YYYY-MM-DD.
-- Status filter: only Posted rows are emitted; Pending rows are skipped.
+- Status filter: only Posted rows are emitted; Pending rows are skipped and
+  listed in the run output.
+- A posted row with an unreadable date or amount fails the whole file
+  (ParseError) rather than being dropped.
 - USAA's CSV has no transaction reference; FITID is a deterministic SHA-1 of
   date|amount|original_description, with a #N suffix for same-day duplicates so
   re-running on the same CSV yields identical FITIDs (YNAB dedup) but two truly
@@ -26,7 +29,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import List, Optional
 
-from ofx import Transaction, stable_fitid
+from ofx import Transaction, raise_if_bad_rows, report_pending, stable_fitid
 
 
 # Matches "CHECK # 0000001234", "CHECK#1234", "Check # 0009876" etc.
@@ -95,33 +98,34 @@ def _trntype(category: str, description: str, original: str, amount: Decimal) ->
 
 def parse(csv_path: Path) -> List[Transaction]:
     out: List[Transaction] = []
-    skipped = 0
+    pending: List[str] = []
+    problems: List[str] = []
     same_day_seen: dict[tuple, int] = defaultdict(int)
     with csv_path.open(encoding="utf-8-sig", newline="") as f:
         reader = csv.DictReader(f)
         for row in reader:
+            line = reader.line_num
             status = (row.get("Status") or "").strip()
-            if status and status.lower() != "posted":
-                skipped += 1
-                continue
             date_str = (row.get("Date") or "").strip()
-            if not date_str:
-                skipped += 1
+            raw_amount = (row.get("Amount") or "").strip()
+            description = (row.get("Description") or "").strip()
+            original = (row.get("Original Description") or "").strip()
+            category = (row.get("Category") or "").strip()
+            if status and status.lower() != "posted":
+                pending.append(
+                    f"{date_str}  {description or original}  {raw_amount}".strip()
+                )
                 continue
             try:
                 dt = datetime.strptime(date_str, "%Y-%m-%d")
             except ValueError:
-                skipped += 1
+                problems.append(f"line {line}: date '{date_str}' is not YYYY-MM-DD")
                 continue
             try:
-                amount = Decimal((row.get("Amount") or "0").strip())
+                amount = Decimal(raw_amount or "0")
             except InvalidOperation:
-                skipped += 1
+                problems.append(f"line {line}: amount '{raw_amount}' is not a plain number")
                 continue
-
-            description = (row.get("Description") or "").strip()
-            original = (row.get("Original Description") or "").strip()
-            category = (row.get("Category") or "").strip()
 
             key = (date_str, str(amount), original or description)
             same_day_seen[key] += 1
@@ -145,6 +149,6 @@ def parse(csv_path: Path) -> List[Transaction]:
                     check_num=check_num,
                 )
             )
-    if skipped:
-        print(f"[usaa] Skipped {skipped} non-posted or unparseable rows")
+    raise_if_bad_rows("usaa", problems)
+    report_pending("usaa", pending)
     return out

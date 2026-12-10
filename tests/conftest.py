@@ -17,10 +17,10 @@ from pathlib import Path
 
 import pytest
 
-# Make the project root importable for `import convert`, `import accounts`, etc.
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
+# Make src/ importable for `import convert`, `import accounts`, etc.
+SRC_DIR = Path(__file__).resolve().parent.parent / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
 
 
 # --- Synthetic CSV bodies ----------------------------------------------------
@@ -78,17 +78,16 @@ USBank,Checking,33334444559876
 
 @pytest.fixture
 def workspace(tmp_path, monkeypatch):
-    """Set up an isolated tmp dir laid out like the project's csv_sources/
-    layout, with a populated accounts.ini, then chdir into it. Tests can call
-    convert.main(...) directly and the relative paths Just Work.
+    """Set up an isolated tmp dir laid out like the app's folder: bank
+    CSVs dropped in the root (canonical names) plus a populated
+    accounts.ini, then chdir into it. Tests can call convert.main(...)
+    directly and the relative paths Just Work.
 
-    Files follow the <prefix>_<type-token>_<digits>.csv convention.
+    Files follow the YYYYMMDD_<bank>_<type-token>_<digits>.csv convention.
     """
-    src = tmp_path / "csv_sources"
-    src.mkdir(parents=True)
-    (src / "20260105_bofa_cc_1234.csv").write_text(BOFA_CSV)
-    (src / "20260205_usaa_sa_5678.csv").write_text(USAA_SAVINGS_CSV)
-    (src / "20260305_usaa_ca_9999.csv").write_text(USAA_CHECKING_CSV)
+    (tmp_path / "20260105_bofa_cc_1234.csv").write_text(BOFA_CSV)
+    (tmp_path / "20260205_usaa_sa_5678.csv").write_text(USAA_SAVINGS_CSV)
+    (tmp_path / "20260305_usaa_ca_9999.csv").write_text(USAA_CHECKING_CSV)
     (tmp_path / "accounts.ini").write_text(ACCOUNTS_INI)
     monkeypatch.chdir(tmp_path)
     return tmp_path
@@ -96,9 +95,7 @@ def workspace(tmp_path, monkeypatch):
 
 @pytest.fixture
 def empty_workspace(tmp_path, monkeypatch):
-    """Same shape as `workspace` but with NO accounts.ini and NO CSVs —
-    used for "missing setup" error-path tests."""
-    src = tmp_path / "csv_sources"
-    src.mkdir(parents=True)
+    """Bare folder with NO accounts.ini and NO CSVs — used for
+    "missing setup" error-path tests."""
     monkeypatch.chdir(tmp_path)
     return tmp_path

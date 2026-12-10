@@ -8,8 +8,8 @@
 block_cipher = None
 
 a = Analysis(
-    ["app.py"],
-    pathex=["."],
+    ["src/app.py"],
+    pathex=["src"],
     binaries=[],
     datas=[],
     # convert.py imports parsers/{bofa_credit,usaa,usbank}.py dynamically

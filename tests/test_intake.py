@@ -1,27 +1,27 @@
-"""Tests for intake.py — auto-ingest of downloaded/ CSV files.
+"""Tests for intake.py — planning the ingest of CSVs dropped into the
+app's root folder.
 
-Each test sets up a fresh tmp_path workspace (csv_sources/, accounts.ini,
-downloaded/) and exercises the ingest pipeline against synthetic
-filenames. Real bank data is never touched.
+Each test sets up a fresh tmp_path workspace (accounts.ini + dropped
+CSVs in the root) and exercises plan_ingest() directly or the full
+batch pipeline via convert.main([]). Real bank data is never touched.
 """
 
 from __future__ import annotations
 
 import os
-import time
 from datetime import datetime
 from pathlib import Path
 
 import pytest
 
-import intake
 from accounts import load_accounts
 from intake import (
+    ARCHIVE_DIR,
+    IngestError,
     _all_digit_runs,
-    _extract_note,
     _match_filename_to_row,
     build_canonical_stem,
-    ingest_downloaded,
+    plan_ingest,
 )
 from conftest import BOFA_CSV, USAA_CHECKING_CSV, USAA_SAVINGS_CSV
 
@@ -56,54 +56,32 @@ def test_all_digit_runs(stem, expected):
 
 # ---------- note extraction --------------------------------------------------
 
-@pytest.mark.parametrize(
-    "stem,matched,expected_note",
-    [
-        # Trailing punctuation stripped, internal preserved
-        ("April2026_1234",       "1234", "April2026"),
-        ("April_2026_1234",      "1234", "April_2026"),
-        ("currentTransaction_1234", "1234", "currentTransaction"),
-        ("bk_download_5566778899", "5566778899", "bk_download"),
-        # Leading punctuation stripped
-        ("1234_April2026",       "1234", "April2026"),
-        # Both edges stripped
-        ("__1234_April2026__",   "1234", "April2026"),
-        # Only the digit run, nothing else
-        ("1234",                 "1234", ""),
-        # Internal hyphens and dots survive
-        ("Q1.export-2026_1234",  "1234", "Q1.export-2026"),
-    ],
-)
-def test_extract_note(stem, matched, expected_note):
-    assert _extract_note(stem, matched) == expected_note
-
-
 # ---------- canonical name construction --------------------------------------
 
 def test_build_canonical_stem_with_note():
     assert (
         build_canonical_stem("20260507", "bofa", "cc", "1234", "April2026")
-        == "20260507_bofa_cc_1234_(April2026)"
+        == "20260507 - bofa_cc_1234_(April2026)"
     )
 
 
 def test_build_canonical_stem_without_note():
-    assert build_canonical_stem("20260507", "bofa", "cc", "1234", "") == "20260507_bofa_cc_1234"
+    assert build_canonical_stem("20260507", "bofa", "cc", "1234", "") == "20260507 - bofa_cc_1234"
 
 
 def test_build_canonical_stem_collision_suffix_with_note():
     assert (
         build_canonical_stem("20260507", "bofa", "cc", "1234", "April2026", n=1)
-        == "20260507_bofa_cc_1234_(April2026_1)"
+        == "20260507 - bofa_cc_1234_(April2026)_1"
     )
     assert (
         build_canonical_stem("20260507", "bofa", "cc", "1234", "April2026", n=5)
-        == "20260507_bofa_cc_1234_(April2026_5)"
+        == "20260507 - bofa_cc_1234_(April2026)_5"
     )
 
 
 def test_build_canonical_stem_collision_suffix_without_note():
-    assert build_canonical_stem("20260507", "bofa", "cc", "1234", "", n=1) == "20260507_bofa_cc_1234_(1)"
+    assert build_canonical_stem("20260507", "bofa", "cc", "1234", "", n=1) == "20260507 - bofa_cc_1234_1"
 
 
 # ---------- filename → row matching ------------------------------------------
@@ -157,370 +135,283 @@ def test_match_filename_ambiguous_across_banks():
     assert row is None and run is None
 
 
-# ---------- ingest end-to-end ------------------------------------------------
+# ---------- plan_ingest fixtures ---------------------------------------------
 
 @pytest.fixture
-def ingest_workspace(workspace):
-    """Augment the standard workspace with a downloaded/ directory."""
-    (workspace / "downloaded").mkdir()
-    return workspace
+def drop_workspace(tmp_path, monkeypatch):
+    """Bare app folder: accounts.ini only — tests drop their own files
+    into the root."""
+    from conftest import ACCOUNTS_INI
+    (tmp_path / "accounts.ini").write_text(ACCOUNTS_INI)
+    monkeypatch.chdir(tmp_path)
+    return tmp_path
 
 
-def test_ingest_renames_bofa_credit_card_file(ingest_workspace):
-    src = ingest_workspace / "downloaded/April2026_1234.csv"
+def _rows(ws):
+    return load_accounts(ws / "accounts.ini")
+
+
+# ---------- plan_ingest ------------------------------------------------------
+
+def test_plan_computes_canonical_archive_dest(drop_workspace):
+    src = drop_workspace / "April2026_1234.csv"
     src.write_text(BOFA_CSV)
     _set_mtime(src, 2026, 5, 7)
 
-    rows = load_accounts(ingest_workspace / "accounts.ini")
-    moved, errors = ingest_downloaded(rows)
+    plan = plan_ingest(src, _rows(drop_workspace))
 
-    assert moved == 1
-    assert errors == []
-    dest = ingest_workspace / "csv_sources/20260507_bofa_cc_1234_(April2026).csv"
-    assert dest.is_file()
-    assert not src.exists()  # source moved, not copied
+    assert plan.dest == ARCHIVE_DIR / "20260507 - bofa_cc_1234_(April2026_1234).csv"
+    assert plan.account_number == "4000111122221234"
+    # Planning moves nothing.
+    assert src.is_file()
+    assert not plan.dest.exists()
 
 
-def test_ingest_uses_file_mtime_for_date_prefix(ingest_workspace):
-    src = ingest_workspace / "downloaded/exp_1234.csv"
+def test_plan_uses_file_mtime_for_date_prefix(drop_workspace):
+    src = drop_workspace / "exp_1234.csv"
     src.write_text(BOFA_CSV)
     _set_mtime(src, 2024, 3, 19)
 
-    rows = load_accounts(ingest_workspace / "accounts.ini")
-    ingest_downloaded(rows)
-
-    assert (ingest_workspace / "csv_sources/20240319_bofa_cc_1234_(exp).csv").is_file()
+    plan = plan_ingest(src, _rows(drop_workspace))
+    assert plan.dest.name == "20240319 - bofa_cc_1234_(exp_1234).csv"
 
 
-def test_ingest_collision_appends_numeric_suffix(ingest_workspace):
-    """Two source files that resolve to the same canonical destination
-    each get their own _N suffix inside the parens."""
-    src1 = ingest_workspace / "downloaded/April2026_1234.csv"
-    src1.write_text(BOFA_CSV)
-    _set_mtime(src1, 2026, 5, 7)
-
-    # Pre-populate the destination so the first ingest sees a collision
-    target = ingest_workspace / "csv_sources/20260507_bofa_cc_1234_(April2026).csv"
+def test_plan_collision_appends_numeric_suffix(drop_workspace):
+    """A source that resolves to an already-archived canonical name gets
+    a `_N` suffix."""
+    target = drop_workspace / ARCHIVE_DIR / "20260507 - bofa_cc_1234_(April2026_1234).csv"
+    target.parent.mkdir()
     target.write_text("# pre-existing")
 
-    rows = load_accounts(ingest_workspace / "accounts.ini")
-    ingest_downloaded(rows)
-
-    # Original target untouched
-    assert target.read_text() == "# pre-existing"
-    # Source moved with _1 suffix
-    assert (ingest_workspace / "csv_sources/20260507_bofa_cc_1234_(April2026_1).csv").is_file()
-    assert not src1.exists()
-
-
-def test_ingest_empty_note_collision_uses_bare_number(ingest_workspace):
-    """Filename that's just digits → no note. Collision adds `(1)` etc."""
-    target = ingest_workspace / "csv_sources/20260507_bofa_cc_1234.csv"
-    target.write_text("# pre-existing")
-
-    src = ingest_workspace / "downloaded/1234.csv"
+    src = drop_workspace / "April2026_1234.csv"
     src.write_text(BOFA_CSV)
     _set_mtime(src, 2026, 5, 7)
 
-    rows = load_accounts(ingest_workspace / "accounts.ini")
-    ingest_downloaded(rows)
-
-    assert (ingest_workspace / "csv_sources/20260507_bofa_cc_1234_(1).csv").is_file()
+    plan = plan_ingest(src, _rows(drop_workspace))
+    assert plan.dest.name == "20260507 - bofa_cc_1234_(April2026_1234)_1.csv"
 
 
-def test_ingest_unmatched_file_logged_and_left_in_place(ingest_workspace):
-    """`8888888888` is not a suffix of any fixture account — must not move."""
-    src1 = ingest_workspace / "downloaded/no_digits_here.csv"
-    src1.write_text(BOFA_CSV)
-    src2 = ingest_workspace / "downloaded/random_8888888888.csv"
+def test_plan_empty_note_collision_uses_bare_number(drop_workspace):
+    """Filename that's just digits: the original name (the digits) is
+    still kept whole. Collision adds `_1` etc."""
+    target = drop_workspace / ARCHIVE_DIR / "20260507 - bofa_cc_1234_(1234).csv"
+    target.parent.mkdir()
+    target.write_text("# pre-existing")
+
+    src = drop_workspace / "1234.csv"
+    src.write_text(BOFA_CSV)
+    _set_mtime(src, 2026, 5, 7)
+
+    plan = plan_ingest(src, _rows(drop_workspace))
+    assert plan.dest.name == "20260507 - bofa_cc_1234_(1234)_1.csv"
+
+
+def test_plan_unmatched_file_raises(drop_workspace):
+    """`8888888888` is not a suffix of any fixture account."""
+    src = drop_workspace / "random_8888888888.csv"
+    src.write_text(BOFA_CSV)
+    with pytest.raises(IngestError, match="did not uniquely match"):
+        plan_ingest(src, _rows(drop_workspace))
+
+
+def test_plan_no_digits_ambiguous_content_raises(drop_workspace):
+    """No digits AND the body matches two accounts sharing a schema
+    (USAA savings + checking) → refuse to guess, ask for digits."""
+    src = drop_workspace / "no_digits_here.csv"
+    src.write_text(USAA_SAVINGS_CSV)
+    with pytest.raises(IngestError, match="no digit sequence"):
+        plan_ingest(src, _rows(drop_workspace))
+
+
+def test_plan_no_digits_unique_content_fallback(drop_workspace):
+    """A digit-less filename (banks sometimes export plain
+    `transactions.csv`) still routes when the body validates against
+    exactly ONE account's bank format."""
+    src = drop_workspace / "transactions.csv"
+    src.write_text(BOFA_CSV)  # only the BofA cc account's schema matches
+    _set_mtime(src, 2026, 5, 7)
+
+    plan = plan_ingest(src, _rows(drop_workspace))
+    assert plan.dest.name == "20260507 - bofa_cc_1234_(transactions).csv"
+    assert plan.account_number == "4000111122221234"
+
+
+def test_plan_no_digits_unmatched_content_raises(drop_workspace):
+    """No digits and a body that matches no account's schema at all."""
+    src = drop_workspace / "shopping_list.csv"
+    src.write_text("milk,eggs,bread\n1,2,3\n")
+    with pytest.raises(IngestError, match="no digit sequence"):
+        plan_ingest(src, _rows(drop_workspace))
+
+
+def test_plan_rejects_file_with_wrong_format_for_matched_bank(drop_workspace):
+    """Filename digits route the file to BofA Credit Card, but the body
+    is a USAA-style CSV — header validation refuses it."""
+    src = drop_workspace / "Apr2026_1234.csv"
+    src.write_text(USAA_SAVINGS_CSV)  # BofA digits, USAA body — mismatch
+    with pytest.raises(IngestError, match="format validation failed"):
+        plan_ingest(src, _rows(drop_workspace))
+
+
+def test_plan_rejects_corrupt_csv(drop_workspace):
+    """A file whose digits would otherwise match an account but whose
+    contents aren't a recognisable CSV at all is also rejected."""
+    src = drop_workspace / "garbage_1234.csv"
+    src.write_text("\x00\x01binary\x02garbage\x03not even close to a CSV")
+    with pytest.raises(IngestError, match="format validation failed"):
+        plan_ingest(src, _rows(drop_workspace))
+
+
+def test_plan_recognizes_already_canonical_filename(drop_workspace):
+    """A file dropped with an ALREADY-canonical name (e.g. user moved a
+    file back out of the archive) is planned AS-IS — the rename logic
+    must not stack a new `(note)` wrapper around the existing one."""
+    src = drop_workspace / "20260507_bofa_cc_1234_(April2026).csv"
+    src.write_text(BOFA_CSV)
+
+    plan = plan_ingest(src, _rows(drop_workspace))
+    assert plan.dest.name == "20260507 - bofa_cc_1234_(April2026).csv"
+
+    # same for a file already in the current "YYYYMMDD - " form
+    src2 = drop_workspace / "20260507 - bofa_cc_1234_(March2026).csv"
     src2.write_text(BOFA_CSV)
-
-    rows = load_accounts(ingest_workspace / "accounts.ini")
-    moved, errors = ingest_downloaded(rows)
-
-    assert moved == 0
-    assert len(errors) == 2
-    assert src1.is_file()
-    assert src2.is_file()
-    reasons = {p.name: msg for p, msg in errors}
-    assert "no digit sequence" in reasons["no_digits_here.csv"]
-    assert "did not uniquely match" in reasons["random_8888888888.csv"]
+    plan2 = plan_ingest(src2, _rows(drop_workspace))
+    assert plan2.dest.name == "20260507 - bofa_cc_1234_(March2026).csv"
 
 
-def test_ingest_routes_usaa_savings_vs_checking_separately(ingest_workspace):
-    """Two USAA files with different full Account Numbers each route to
-    their canonical bank+type — savings vs checking."""
-    src_sa = ingest_workspace / "downloaded/bk_download_99988875678.csv"
-    src_sa.write_text(USAA_SAVINGS_CSV)
-    _set_mtime(src_sa, 2026, 5, 7)
-
-    src_ca = ingest_workspace / "downloaded/bk_download_55544439999.csv"
-    src_ca.write_text(USAA_CHECKING_CSV)
-    _set_mtime(src_ca, 2026, 5, 7)
-
-    rows = load_accounts(ingest_workspace / "accounts.ini")
-    moved, errors = ingest_downloaded(rows)
-
-    assert moved == 2
-    assert errors == []
-    assert (ingest_workspace / "csv_sources/20260507_usaa_sa_99988875678_(bk_download).csv").is_file()
-    assert (ingest_workspace / "csv_sources/20260507_usaa_ca_55544439999_(bk_download).csv").is_file()
-
-
-def test_ingest_handles_missing_downloaded_dir(ingest_workspace):
-    (ingest_workspace / "downloaded").rmdir()
-    rows = load_accounts(ingest_workspace / "accounts.ini")
-    moved, errors = ingest_downloaded(rows)
-    assert moved == 0
-    assert errors == []
-
-
-def test_ingest_skips_non_csv_files(ingest_workspace):
-    """Files that aren't .csv (case-insensitive) are silently skipped."""
-    txt = ingest_workspace / "downloaded/notes.txt"
-    txt.write_text("not a csv")
-    rows = load_accounts(ingest_workspace / "accounts.ini")
-    moved, errors = ingest_downloaded(rows)
-    assert moved == 0
-    assert errors == []
-    assert txt.is_file()
-
-
-def test_ingest_uppercase_csv_extension(ingest_workspace):
-    """`.CSV` extension also gets ingested."""
-    src = ingest_workspace / "downloaded/exp_1234.CSV"
-    src.write_text(BOFA_CSV)
-    _set_mtime(src, 2026, 5, 7)
-    rows = load_accounts(ingest_workspace / "accounts.ini")
-    moved, errors = ingest_downloaded(rows)
-    assert moved == 1
-    # Output stem is canonical-cased; .csv is lowercase as we control it
-    assert (ingest_workspace / "csv_sources/20260507_bofa_cc_1234_(exp).csv").is_file()
+def test_plan_canonical_form_validates_format(drop_workspace):
+    """Even canonical-named files have their content validated."""
+    src = drop_workspace / "20260507_bofa_cc_1234_(forged).csv"
+    src.write_text(USAA_SAVINGS_CSV)  # canonical BofA name, USAA body
+    with pytest.raises(IngestError, match="format validation failed"):
+        plan_ingest(src, _rows(drop_workspace))
 
 
 # ---------- batch integration ------------------------------------------------
 
-def test_batch_ingests_then_converts(ingest_workspace):
-    """Full pipeline: drop a file in downloaded/, run batch, expect the
-    file to be moved AND converted to QFX in one shot."""
+def test_batch_converts_then_archives_messy_drop(drop_workspace):
+    """Full pipeline: drop a bank-named file in the root, run batch —
+    QFX appears in the root, source lands in the archive canonically."""
     import convert
 
-    src = ingest_workspace / "downloaded/April2026_1234.csv"
+    src = drop_workspace / "April2026_1234.csv"
     src.write_text(BOFA_CSV)
     _set_mtime(src, 2026, 5, 7)
 
-    # The standard workspace fixture also seeds csv_sources/ with three
-    # files; batch will convert all of them. Ingest should add a fourth.
     rc = convert.main([])
     assert rc == 0
-
-    # Source moved
     assert not src.exists()
-    csv_dest = ingest_workspace / "csv_sources/20260507_bofa_cc_1234_(April2026).csv"
-    qfx_dest = ingest_workspace / "qfx_converted_output/20260507_bofa_cc_1234_(April2026).qfx"
-    assert csv_dest.is_file()
-    assert qfx_dest.is_file()
+    assert (drop_workspace / ARCHIVE_DIR / "20260507 - bofa_cc_1234_(April2026_1234).csv").is_file()
+    assert (drop_workspace / "20260507 - bofa_cc_1234_(April2026_1234).qfx").is_file()
 
 
-def test_batch_logs_unmatched_downloaded_files(ingest_workspace):
-    """An unmatched file in downloaded/ shows up in the run-error log
-    alongside any csv_sources/ failures."""
+def test_batch_routes_usaa_savings_vs_checking_separately(drop_workspace):
+    """Two USAA files with different full Account Numbers each route to
+    their canonical bank+type — savings vs checking."""
     import convert
 
-    bad = ingest_workspace / "downloaded/no_digits_here.csv"
-    bad.write_text(BOFA_CSV)
+    src_sa = drop_workspace / "bk_download_99988875678.csv"
+    src_sa.write_text(USAA_SAVINGS_CSV)
+    _set_mtime(src_sa, 2026, 5, 7)
+
+    src_ca = drop_workspace / "bk_download_55544439999.csv"
+    src_ca.write_text(USAA_CHECKING_CSV)
+    _set_mtime(src_ca, 2026, 5, 7)
+
+    rc = convert.main([])
+    assert rc == 0
+    assert (drop_workspace / ARCHIVE_DIR / "20260507 - usaa_sa_5678_(bk_download_99988875678).csv").is_file()
+    assert (drop_workspace / ARCHIVE_DIR / "20260507 - usaa_ca_9999_(bk_download_55544439999).csv").is_file()
+
+
+def test_batch_one_bad_file_blocks_the_whole_run(drop_workspace):
+    """One good file, one bad file → all-or-nothing: neither converts,
+    both stay in the root, nothing is archived."""
+    import convert
+
+    good = drop_workspace / "Apr2026_1234.csv"
+    good.write_text(BOFA_CSV)
+    _set_mtime(good, 2026, 5, 7)
+
+    bad = drop_workspace / "Apr2026_5678.csv"   # USAA-savings digits…
+    bad.write_text(BOFA_CSV)                    # …but BofA body
+
+    rc = convert.main([])
+    assert rc == 1
+    assert good.is_file()
+    assert bad.is_file()
+    assert not (drop_workspace / ARCHIVE_DIR).exists()
+    assert not list(drop_workspace.glob("*.qfx"))
+
+
+def test_batch_logs_unmatched_files(drop_workspace):
+    """Unmatched drops show up in the run-error log and stay put.
+    (USAA body with no digits is ambiguous — savings and checking share
+    a schema — so neither digit matching nor content matching helps.)"""
+    import convert
+
+    bad = drop_workspace / "no_digits_here.csv"
+    bad.write_text(USAA_SAVINGS_CSV)
 
     rc = convert.main([])
     assert rc == 1
     assert bad.is_file()  # not moved
 
-    logs = list((ingest_workspace / "logs").glob("*_run_errors.log"))
+    logs = list((drop_workspace / "logs").glob("*_run_errors.log"))
     assert len(logs) == 1
-    text = logs[0].read_text()
-    assert "no_digits_here.csv" in text
+    assert "no_digits_here.csv" in logs[0].read_text()
 
 
-# ---------- format validation at ingest --------------------------------------
+def test_batch_converts_digitless_file_via_content(drop_workspace):
+    """End-to-end: `transactions.csv` (no digits) with a BofA body
+    converts and archives under the account's last-4."""
+    import convert
 
-def test_ingest_rejects_file_with_wrong_format_for_matched_bank(ingest_workspace):
-    """Filename digits route the file to BofA Credit Card, but the body
-    is a USAA-style CSV — header validation refuses to move it. The
-    file stays in downloaded/ and the reason is logged."""
-    src = ingest_workspace / "downloaded/Apr2026_1234.csv"
-    src.write_text(USAA_SAVINGS_CSV)  # BofA digits, USAA body — mismatch
+    src = drop_workspace / "transactions.csv"
+    src.write_text(BOFA_CSV)
+    _set_mtime(src, 2026, 5, 7)
 
-    rows = load_accounts(ingest_workspace / "accounts.ini")
-    moved, errors = ingest_downloaded(rows)
-
-    assert moved == 0
-    assert len(errors) == 1
-    assert src.is_file()  # stayed in downloaded/
-    path, reason = errors[0]
-    assert path.name == src.name
-    assert "format validation failed" in reason
-    assert "Bank of America" in reason
+    rc = convert.main([])
+    assert rc == 0
+    assert not src.exists()
+    assert (drop_workspace / ARCHIVE_DIR / "20260507 - bofa_cc_1234_(transactions).csv").is_file()
+    assert (drop_workspace / "20260507 - bofa_cc_1234_(transactions).qfx").is_file()
 
 
-def test_ingest_rejects_corrupt_csv(ingest_workspace):
-    """A file whose digits would otherwise match an account but whose
-    contents aren't a recognisable CSV at all is also rejected."""
-    src = ingest_workspace / "downloaded/garbage_1234.csv"
-    src.write_text("\x00\x01binary\x02garbage\x03not even close to a CSV")
+def test_batch_skips_non_csv_files(drop_workspace):
+    """Files that aren't .csv (case-insensitive) are ignored — the app's
+    own accounts.ini, .exe, etc. live in the same folder."""
+    import convert
 
-    rows = load_accounts(ingest_workspace / "accounts.ini")
-    moved, errors = ingest_downloaded(rows)
-
-    assert moved == 0
-    assert len(errors) == 1
-    assert "format validation failed" in errors[0][1]
+    txt = drop_workspace / "notes.txt"
+    txt.write_text("not a csv")
+    rc = convert.main([])
+    assert rc == 0
+    assert txt.is_file()
 
 
-def test_ingest_validates_each_file_independently(ingest_workspace):
-    """One good file, one bad file → good one moves, bad one stays."""
-    good = ingest_workspace / "downloaded/Apr2026_1234.csv"
-    good.write_text(BOFA_CSV)
-    _set_mtime(good, 2026, 5, 7)
+def test_batch_uppercase_csv_extension(drop_workspace):
+    """`.CSV` extension also gets ingested (archived as lowercase .csv)."""
+    import convert
 
-    bad = ingest_workspace / "downloaded/Apr2026_5678.csv"   # USAA-savings digits…
-    bad.write_text(BOFA_CSV)                                  # …but BofA body
+    src = drop_workspace / "exp_1234.CSV"
+    src.write_text(BOFA_CSV)
+    _set_mtime(src, 2026, 5, 7)
 
-    rows = load_accounts(ingest_workspace / "accounts.ini")
-    moved, errors = ingest_downloaded(rows)
-
-    assert moved == 1
-    assert (ingest_workspace / "csv_sources/20260507_bofa_cc_1234_(Apr2026).csv").is_file()
-    assert not good.exists()
-
-    assert len(errors) == 1
-    assert bad.is_file()  # bad file stays in downloaded/
+    rc = convert.main([])
+    assert rc == 0
+    assert (drop_workspace / ARCHIVE_DIR / "20260507 - bofa_cc_1234_(exp_1234).csv").is_file()
 
 
-def test_f_mode_validates_format(workspace, tmp_path):
+def test_f_mode_validates_format(drop_workspace, tmp_path):
     """`-f` bypasses ingest, so the validator runs there as a safety net."""
     import convert
 
-    bad = tmp_path / "20260507_bofa_cc_1234.csv"
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    bad = sub / "20260507_bofa_cc_1234.csv"
     bad.write_text(USAA_SAVINGS_CSV)  # filename says BofA Credit Card, body is USAA
 
     with pytest.raises(SystemExit) as e:
         convert.main(["-f", str(bad)])
-    msg = str(e.value)
-    assert "format validation failed" in msg
-
-
-def test_ingest_recognizes_already_canonical_filename(ingest_workspace):
-    """A file dropped into downloaded/ that ALREADY has the canonical
-    YYYYMMDD_<token>_<digits>_(<note>).csv shape (e.g. user accidentally
-    moves a file back from csv_sources/) should be relocated to the
-    correct bank dir AS-IS, not have the rename logic stack a new
-    wrapper around the existing note."""
-    src = ingest_workspace / "downloaded/20260507_bofa_cc_1234_(April2026).csv"
-    src.write_text(BOFA_CSV)
-
-    rows = load_accounts(ingest_workspace / "accounts.ini")
-    moved, errors = ingest_downloaded(rows)
-
-    assert moved == 1
-    assert errors == []
-    dest = ingest_workspace / "csv_sources/20260507_bofa_cc_1234_(April2026).csv"
-    assert dest.is_file()
-    assert not src.exists()
-    # Crucially, the inner (note) is preserved verbatim — no nesting.
-    assert "(April2026)" in dest.name
-    assert "20260507_bofa_cc__" not in dest.name
-
-
-def test_ingest_canonical_form_without_note(ingest_workspace):
-    """No-note canonical name moves cleanly too."""
-    src = ingest_workspace / "downloaded/20260507_bofa_cc_1234.csv"
-    src.write_text(BOFA_CSV)
-    rows = load_accounts(ingest_workspace / "accounts.ini")
-    moved, errors = ingest_downloaded(rows)
-    assert moved == 1
-    assert (ingest_workspace / "csv_sources/20260507_bofa_cc_1234.csv").is_file()
-
-
-def test_ingest_canonical_form_collision_appends_suffix(ingest_workspace):
-    """Existing destination with same canonical name → new file gets
-    `_N` suffix appended to its existing note."""
-    target = ingest_workspace / "csv_sources/20260507_bofa_cc_1234_(April2026).csv"
-    target.write_text("# pre-existing")
-
-    src = ingest_workspace / "downloaded/20260507_bofa_cc_1234_(April2026).csv"
-    src.write_text(BOFA_CSV)
-
-    rows = load_accounts(ingest_workspace / "accounts.ini")
-    ingest_downloaded(rows)
-
-    # Original target untouched
-    assert target.read_text() == "# pre-existing"
-    # New file got `_1` suffix inside the parens
-    assert (ingest_workspace / "csv_sources/20260507_bofa_cc_1234_(April2026_1).csv").is_file()
-
-
-def test_ingest_canonical_form_validates_format(ingest_workspace):
-    """Even canonical-named files have their content validated."""
-    src = ingest_workspace / "downloaded/20260507_bofa_cc_1234_(forged).csv"
-    src.write_text(USAA_SAVINGS_CSV)  # canonical BofA name, USAA body
-
-    rows = load_accounts(ingest_workspace / "accounts.ini")
-    moved, errors = ingest_downloaded(rows)
-
-    assert moved == 0
-    assert len(errors) == 1
-    assert "format validation failed" in errors[0][1]
-    assert src.is_file()
-
-
-def test_batch_never_renames_csv_sources_files(workspace):
-    """Contract: once a file lives under csv_sources/, nothing in the
-    pipeline renames it. Snapshot the directory before and after a
-    batch run; the names must be byte-identical."""
-    import convert
-
-    src_dir = workspace / "csv_sources"
-    before = sorted(p.relative_to(src_dir) for p in src_dir.rglob("*.csv"))
-    rc = convert.main([])
-    after = sorted(p.relative_to(src_dir) for p in src_dir.rglob("*.csv"))
-    assert rc == 0
-    assert before == after
-
-
-def test_ingest_never_renames_existing_csv_sources_files(ingest_workspace):
-    """Even when ingest pulls in a new file, existing csv_sources/ files
-    are left exactly as they were."""
-    import convert
-
-    pre = ingest_workspace / "csv_sources/20260105_bofa_cc_1234.csv"
-    pre_mtime = pre.stat().st_mtime
-    pre_size = pre.stat().st_size
-
-    new_src = ingest_workspace / "downloaded/20260507_bofa_cc_1234_(April2026).csv"
-    new_src.write_text(BOFA_CSV)
-
-    convert.main([])
-
-    # The pre-existing file still exists at the same path with the same
-    # mtime + size — nothing in the pipeline touched it.
-    assert pre.is_file()
-    assert pre.stat().st_mtime == pre_mtime
-    assert pre.stat().st_size == pre_size
-
-    # The new file landed alongside it under its own canonical name
-    assert (ingest_workspace / "csv_sources/20260507_bofa_cc_1234_(April2026).csv").is_file()
-
-
-def test_batch_does_not_re_validate_csv_sources(workspace):
-    """csv_sources/ is a trusted archive — once a file is in there, it
-    has already passed validation at ingest time. Batch trusts it and
-    converts without re-running the validator. Verifies that a file
-    with a slightly off header (which a strict validator would reject)
-    is still parsed by batch — the parser is more lenient than the
-    validator."""
-    # The standard workspace fixtures use clean headers, so this test
-    # just exercises the happy path. The point is documented behavior:
-    # batch never calls bank.validator on csv_sources/ files.
-    import convert
-    rc = convert.main([])
-    assert rc == 0
-    assert (workspace / "qfx_converted_output/20260105_bofa_cc_1234.qfx").is_file()
+    assert "format validation failed" in str(e.value)
