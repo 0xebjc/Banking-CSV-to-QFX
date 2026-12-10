@@ -163,7 +163,7 @@ def test_backup_layout_subfolder_per_account(workspace):
 
     assert convert.main([]) == 0
     got = {
-        str(p.relative_to(workspace / BACKUP)): p.read_text()
+        p.relative_to(workspace / BACKUP).as_posix(): p.read_text()
         for p in (workspace / BACKUP).rglob("*.qfx")
     }
     assert got == {
@@ -408,7 +408,7 @@ def test_f_overwrites_existing_qfx(workspace, tmp_path):
 def _snapshot(root: Path) -> dict:
     """Every file under root (except logs/) with its bytes."""
     return {
-        str(p.relative_to(root)): p.read_bytes()
+        p.relative_to(root).as_posix(): p.read_bytes()
         for p in sorted(root.rglob("*"))
         if p.is_file() and "logs" not in p.relative_to(root).parts
     }
