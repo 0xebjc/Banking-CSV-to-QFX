@@ -278,3 +278,68 @@ def test_usbank_parse_emits_check_num_in_qfx(tmp_path):
     assert "<CHECKNUM>9876" in qfx
     # And NOT for the non-check rows
     assert qfx.count("<CHECKNUM>") == 1
+
+
+# ----- unreadable rows fail the file; pending rows are listed ---------------
+
+import pytest
+from ofx import ParseError, AccountInfo, Transaction, write_qfx
+
+_BOFA_H = "Posted Date,Reference Number,Payee,Address,Amount\n"
+
+
+@pytest.mark.parametrize("row", [
+    '01/05/2026,R1,P,A,"-1,234.56"',
+    "01/05/2026,R1,P,A,$5.00",
+    "01/05/2026,R1,P,A,(3.00)",
+    "2026-01-05,R1,P,A,-3.00",
+])
+def test_bofa_unreadable_row_raises(tmp_path, row):
+    csv = _write(tmp_path, "b.csv", _BOFA_H + "01/04/2026,R0,OK,A,-1.00\n" + row + "\n")
+    with pytest.raises(ParseError, match="line 3"):
+        bofa_credit.parse(csv)
+
+
+def test_usaa_unreadable_row_raises(tmp_path):
+    csv = _write(tmp_path, "u.csv", USAA_SAVINGS_CSV + '02/01/2026,"X","X",Other,1.00,Posted\n')
+    with pytest.raises(ParseError, match="line 5"):
+        usaa.parse(csv)
+
+
+def test_usbank_unreadable_row_raises(tmp_path):
+    csv = _write(tmp_path, "s.csv", USBANK_CSV + '"2026-05-06","DEBIT","X","","1,000.00"\n')
+    with pytest.raises(ParseError, match="line 6"):
+        usbank.parse(csv)
+
+
+def test_pending_rows_are_listed(tmp_path, capsys):
+    bofa_credit.parse(_write(tmp_path, "b.csv", BOFA_CSV))
+    usaa.parse(_write(tmp_path, "u.csv", USAA_SAVINGS_CSV))
+    out = capsys.readouterr().out
+    assert "[bofa-credit] Skipped 1 pending rows" in out
+    assert "pending: PENDING RETURN ITEM  100.00" in out
+    assert "[usaa] Skipped 1 pending rows" in out
+
+
+def test_bofa_posted_rows_without_reference_get_distinct_stable_fitids(tmp_path):
+    body = _BOFA_H + "01/05/2026,,COFFEE,A,-4.00\n01/05/2026,TEMPRET,COFFEE,A,-4.00\n"
+    first = [t.fitid for t in bofa_credit.parse(_write(tmp_path, "b.csv", body))]
+    again = [t.fitid for t in bofa_credit.parse(tmp_path / "b.csv")]
+    assert len(set(first)) == 2
+    assert first == again
+
+
+def _name_line(name):
+    q = write_qfx(
+        AccountInfo("CREDITCARD", "1"),
+        [Transaction(datetime(2026, 1, 1), Decimal("-1"), "F", name)],
+    )
+    return next(l for l in q.splitlines() if l.startswith("<NAME>"))[len("<NAME>"):]
+
+
+def test_name_truncated_to_32_chars_without_splitting_entity():
+    # entity would straddle the limit → dropped whole, never "&am"
+    assert _name_line("A" * 29 + "&B Store") == "A" * 29
+    assert _name_line("A" * 20 + "&B Store and more") == "A" * 20 + "&amp;B Store"
+    assert _name_line("B" * 40) == "B" * 32
+    assert _name_line("AT&T") == "AT&amp;T"

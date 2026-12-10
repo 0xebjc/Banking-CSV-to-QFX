@@ -80,6 +80,7 @@ Bank,Account Type,Account Number
 # errors and aren't highlighted.
 _ERROR_RE = re.compile(
     r"(did not convert"
+    r"|✗|Problem:|NOTHING was"
     r"|validation failed"
     r"|does not match"
     r"|did not (uniquely )?match"
@@ -100,18 +101,23 @@ _ERROR_RE = re.compile(
 _REPORT_WIDTH = 60
 
 # A successfully-converted file line, e.g.:
-#   "  April2026_1234.csv  →  20260507_bofa_cc_1234_(April2026).qfx  (76 txns)"
+#   "  April2026_1234.csv  →  20260507 - bofa_cc_1234_(April2026_1234).qfx  (76 txns)"
 # The canonical tokens are parsed from the OUTPUT path — the source may
 # still carry whatever messy name the bank gave it.
 _CONVERTED_RE = re.compile(
-    r"^\s+.+?\s+→\s+(?:\S*/)?(\d{8})_([a-zA-Z][a-zA-Z0-9-]*)_([a-zA-Z][a-zA-Z0-9-]*)_(\d+)"
-    r"(?:_\(([^)]*)\))?\.qfx\s+\((\d+)\s+txns\)\s*$"
+    r"^\s+.+?\s+→\s+(?:.*/)?(\d{8}) - ([a-zA-Z][a-zA-Z0-9-]*)_([a-zA-Z][a-zA-Z0-9-]*)_(\d+)"
+    r"(?:_\((.*)\))?(?:_\d+)?\.qfx\s+\((\d+)\s+txns\)\s*$"
 )
 # Parser-internal "skipped N pending rows" notice (informational, not an error).
 _SKIP_ROWS_RE = re.compile(r"^\[\S+\]\s+Skipped\s+\d+\s+.*\s+rows\s*$")
 # Housekeeping notices from the batch prologue (backup sweep, legacy
 # migration, log cleanup) — informational, shown as-is in the report.
-_NOTICE_RE = re.compile(r"^(Migrated|Moved|Cleared)\b.+$")
+# One line per pending row, printed under the "Skipped N pending rows" notice.
+_PENDING_RE = re.compile(r"^\s+pending:\s+(.+?)\s*$")
+# One line per problem file: "  ✗ <file>: <reason>".
+_PROBLEM_RE = re.compile(r"^\s+✗\s+(.+?):\s+(.+?)\s*$")
+_READY_RE = re.compile(r"^\s+\((\d+) other files? had no problems")
+_NOTICE_RE = re.compile(r"^(Migrated|Moved|Cleared|Renamed)\b.+$")
 _DONE_RE = re.compile(r"^Done:\s+(\d+)\s+file\(s\)\s+converted,\s+(\d+)\s+transactions\.\s*$")
 _FAILED_RE = re.compile(
     r"^(\d+)\s+files?\s+did\s+not\s+convert\b.*?see\s+(\S+)\s*$"
@@ -150,6 +156,9 @@ def _format_run_output(raw: str) -> str:
     converted: list[dict] = []
     notices: list[str] = []
     skipped_rows = False
+    pending_rows: list[str] = []
+    problems: list[tuple[str, str]] = []
+    ready = 0
     done: tuple[int, int] | None = None
     failed: tuple[int, str] | None = None
 
@@ -170,6 +179,18 @@ def _format_run_output(raw: str) -> str:
             continue
         if _SKIP_ROWS_RE.match(line):
             skipped_rows = True
+            continue
+        m = _PENDING_RE.match(line)
+        if m:
+            pending_rows.append(m.group(1))
+            continue
+        m = _PROBLEM_RE.match(line)
+        if m:
+            problems.append((m.group(1), m.group(2)))
+            continue
+        m = _READY_RE.match(line)
+        if m:
+            ready = int(m.group(1))
             continue
         m = _DONE_RE.match(line)
         if m:
@@ -213,10 +234,17 @@ def _format_run_output(raw: str) -> str:
             lines.append(f"     {label:<{label_w}}{txn_str}")
         lines.append("")
 
-    if skipped_rows:
+    if skipped_rows and not problems:
         lines.append(" ⓘ Pending/non-posted rows inside the CSVs were")
         lines.append("   skipped (this is normal — they'll appear in")
-        lines.append("   future exports once they post).")
+        lines.append("   future exports once they post):")
+        for row in pending_rows:
+            lines.append(f"     · {row}")
+        lines.append("")
+
+    for name, reason in problems:
+        lines.append(f" ✗ {name}")
+        lines.append(f"   Problem: {reason}")
         lines.append("")
 
     lines.append("─" * width)
@@ -228,6 +256,11 @@ def _format_run_output(raw: str) -> str:
         nf, log = failed
         word = "file" if nf == 1 else "files"
         lines.append(f" ⚠ {nf} {word} did not convert")
+        if not done:
+            lines.append("   NOTHING was converted or moved — no files changed.")
+            if ready:
+                lines.append(f"   ({ready} other file(s) are fine and waiting.)")
+            lines.append("   Fix or remove the file(s) above, then Convert again.")
         lines.append(f"   See {log}")
     lines.append("─" * width)
     lines.append("")
@@ -266,10 +299,39 @@ def _open_in_file_manager(path: Path) -> None:
         subprocess.Popen(["xdg-open", str(path)])
 
 
+# ---------- Dark theme (Monokai) ---------------------------------------------
+# One palette for the whole window; the log pane uses it like a terminal,
+# with a different colour per kind of line (see App._log).
+MONOKAI = {
+    "bg":       "#272822",   # log pane background
+    "chrome":   "#1e1f1c",   # window background around the pane
+    "button":   "#3e3d32",   # neutral button face
+    "button_hi": "#57564a",  # neutral button, hovered/pressed
+    "fg":       "#f8f8f2",   # normal text
+    "comment":  "#75715e",   # dim text: rules, detail rows
+    "red":      "#f92672",   # errors
+    "orange":   "#fd971f",   # problem details / warnings
+    "yellow":   "#e6db74",   # notices
+    "green":    "#a6e22e",   # success
+    "blue":     "#66d9ef",   # headings
+    "purple":   "#ae81ff",   # numbers / file rows
+    "select":   "#49483e",   # text selection
+}
+
+
 class App:
     def __init__(self, root: tk.Tk) -> None:
         root.title(APP_TITLE)
-        root.geometry("760x520")
+        c = MONOKAI
+        root.configure(bg=c["chrome"])
+        plain_btn = dict(
+            bg=c["button"], fg=c["fg"], activebackground=c["button_hi"],
+            activeforeground=c["fg"], relief="flat", bd=0,
+            highlightthickness=1, highlightbackground=c["comment"],
+            cursor="hand2",
+        )
+        root.geometry("900x580")
+        root.minsize(820, 420)
 
         # First-launch bootstrap: write a starter accounts.ini if it's
         # missing. That's the only setup the app needs — CSVs are
@@ -281,63 +343,104 @@ class App:
             self._created_accounts_ini = True
 
         # Toolbar: folder + file shortcuts across the top
-        folders = tk.Frame(root)
+        # (only harmless "open" shortcuts live up here — the destructive
+        # Delete button sits in the bottom bar, away from the corner where
+        # a window's close button is expected).
+        folders = tk.Frame(root, bg=c["chrome"])
         folders.pack(fill="x", padx=10, pady=(10, 5))
-        tk.Button(
-            folders, text="Edit accounts.ini",
-            command=lambda: _open_in_file_manager(ACCOUNTS_INI),
-        ).pack(side="left", padx=4)
-        tk.Button(
-            folders, text="Open this folder",
-            command=lambda: _open_in_file_manager(Path.cwd()),
-        ).pack(side="left", padx=4)
-        for d in (ARCHIVE_DIR, QFX_BACKUP_DIR):
+        top_font = ("Helvetica", 12, "bold")
+
+        def top_button(text: str, colour: str, command) -> None:
+            btn = dict(plain_btn, fg=c[colour], activeforeground=c[colour])
             tk.Button(
-                folders, text=f"Open {d.name}/",
-                command=lambda p=d: _open_in_file_manager(p),
+                folders, text=text, font=top_font, padx=10, pady=4,
+                command=command, **btn,
             ).pack(side="left", padx=4)
+
+        top_button("Edit Accounts", "purple",
+                   lambda: _open_in_file_manager(ACCOUNTS_INI))
+        top_button("Open Folder", "green",
+                   lambda: _open_in_file_manager(Path.cwd()))
+        top_button("Open Downloads", "green",
+                   lambda: _open_in_file_manager(ARCHIVE_DIR))
+        top_button("Open Backups", "green",
+                   lambda: _open_in_file_manager(QFX_BACKUP_DIR))
+        # QUIT sits where a window's close control is expected.
         tk.Button(
-            folders, text="Clear QFX backups",
-            command=self.clear_files, fg="#990000", cursor="hand2",
+            folders, text="QUIT", command=root.quit,
+            bg="#c62828", fg="white", activebackground="#a31f1f",
+            activeforeground="white", font=top_font,
+            padx=14, pady=4, relief="raised", bd=2, cursor="hand2",
         ).pack(side="right", padx=4)
 
-        # Log pane — boxed under a labelled frame, errors in red.
-        log_frame = tk.LabelFrame(
-            root, text="Output log", padx=4, pady=4, font=("Helvetica", 10, "bold"),
-        )
-        log_frame.pack(fill="both", expand=True, padx=10, pady=10)
-        self.log_pane = scrolledtext.ScrolledText(
-            log_frame, height=20, font=("Consolas", 10), state="disabled",
-            relief="sunken", borderwidth=1,
-        )
-        self.log_pane.pack(fill="both", expand=True)
-        # Tags for line-level coloring. error → red, success → green,
-        # heading → bold, everything else → default.
-        self.log_pane.tag_configure("error", foreground="#c00000")
-        self.log_pane.tag_configure("info", foreground="#000000")
-        self.log_pane.tag_configure("success", foreground="#0a7a30")
-        self.log_pane.tag_configure(
-            "heading", font=("Consolas", 10, "bold"), foreground="#222222",
-        )
-
-        # Bottom action bar: status on the left, the primary Convert
-        # button at the bottom-right — sized like a button, not a banner.
-        bottom = tk.Frame(root)
-        bottom.pack(fill="x", padx=10, pady=(0, 10))
+        # Status line, then the bottom action bar: Delete (red) in the
+        # centre, the primary Convert button at the bottom-right.
+        # Both are packed BEFORE the log pane so they keep their space
+        # when the window is made small.
+        bottom = tk.Frame(root, bg=c["chrome"])
+        bottom.pack(side="bottom", fill="x", padx=10, pady=(0, 10))
+        # Equal-width outer columns keep the middle one truly centred.
+        bottom.columnconfigure(0, weight=1, uniform="side")
+        bottom.columnconfigure(2, weight=1, uniform="side")
+        tk.Button(
+            bottom, text="Delete Downloads", command=self.delete_downloads,
+            bg="#c62828", fg="white", activebackground="#a31f1f",
+            activeforeground="white", font=("Helvetica", 12, "bold"),
+            padx=16, pady=6, relief="raised", bd=2, cursor="hand2",
+        ).grid(row=0, column=1)
+        right = tk.Frame(bottom, bg=c["chrome"])
+        right.grid(row=0, column=2, sticky="e")
         self.convert_btn = tk.Button(
-            bottom, text="▶  Convert", command=self.convert,
+            right, text="▶  Convert", command=self.convert,
             bg="#28a745", fg="white", activebackground="#218838",
             activeforeground="white", font=("Helvetica", 13, "bold"),
             padx=28, pady=8, relief="raised", bd=2, cursor="hand2",
         )
         self.convert_btn.pack(side="right")
-        tk.Button(bottom, text="Quit", command=root.quit).pack(
-            side="right", padx=(0, 12), pady=6
-        )
+
         self.status = tk.StringVar(value="")
-        tk.Label(bottom, textvariable=self.status, anchor="w").pack(
-            side="left", fill="x", expand=True
+        self.status_label = tk.Label(
+            root, textvariable=self.status, anchor="w",
+            font=("Helvetica", 11, "bold"), bg=c["chrome"], fg=c["fg"],
         )
+        self.status_label.pack(side="bottom", fill="x", padx=12, pady=(0, 6))
+
+        # Log pane — boxed under a labelled frame, errors in red.
+        log_frame = tk.LabelFrame(
+            root, text="Output log", padx=4, pady=4, font=("Helvetica", 10, "bold"),
+            bg=c["chrome"], fg=c["comment"], bd=1, relief="flat",
+        )
+        log_frame.pack(fill="both", expand=True, padx=10, pady=10)
+        self.log_pane = scrolledtext.ScrolledText(
+            log_frame, height=20, font=("Consolas", 11), state="disabled",
+            relief="flat", borderwidth=0, padx=10, pady=8,
+            bg=c["bg"], fg=c["fg"], insertbackground=c["fg"],
+            selectbackground=c["select"], selectforeground=c["fg"],
+            highlightthickness=1, highlightbackground=c["button"],
+            highlightcolor=c["button"],
+        )
+        self.log_pane.pack(fill="both", expand=True)
+        # The scrollbar is a classic Tk widget; colour what the platform
+        # lets us (Windows draws its own and ignores most of this).
+        try:
+            self.log_pane.vbar.configure(
+                bg=c["button"], activebackground=c["button_hi"],
+                troughcolor=c["chrome"], bd=0, highlightthickness=0,
+            )
+        except tk.TclError:
+            pass
+        # One colour per kind of line — see _log() for which is which.
+        bold = ("Consolas", 11, "bold")
+        tags = self.log_pane.tag_configure
+        tags("info", foreground=c["fg"])
+        tags("error", foreground=c["red"], font=bold)
+        tags("problem", foreground=c["orange"])
+        tags("success", foreground=c["green"], font=bold)
+        tags("heading", foreground=c["blue"], font=bold)
+        tags("rule", foreground=c["comment"])
+        tags("notice", foreground=c["yellow"])
+        tags("detail", foreground="#a59f85")   # lighter than the rules, still readable
+        tags("filerow", foreground=c["purple"])
 
         self._splash()
 
@@ -348,7 +451,7 @@ class App:
         if self._created_accounts_ini:
             self._log(
                 "First launch — created starter accounts.ini.\n"
-                "Click 'Edit accounts.ini' above to fill it in with your "
+                "Click 'Edit Accounts' above to fill it in with your "
                 "bank accounts, save, then drop CSV exports into this "
                 "folder (next to the app) and click Convert.\n\n"
             )
@@ -365,53 +468,88 @@ class App:
                 f"{QFX_BACKUP_DIR.name}/.\n\n"
             )
 
-    def _log(self, text: str) -> None:
-        """Append text to the log pane. Lines pick a tag per their content:
-        - error pattern → red
-        - lines starting with " ✓ " or "═══" or "Done · " → success (green)
-        - lines starting with "     " then content (file rows) → info
-        - everything else → info
+    def _set_status(self, text: str, kind: str = "info") -> None:
+        """Status line under the log, coloured by outcome."""
+        colour = {
+            "ok": "green", "warn": "orange", "error": "red", "busy": "yellow",
+        }.get(kind, "fg")
+        self.status.set(text)
+        self.status_label.configure(fg=MONOKAI[colour])
+
+    @staticmethod
+    def _tag_for(line: str) -> str:
+        """Pick the colour tag for one log line:
+          rule     ═══ / ─── separators                    (dim)
+          heading  "Conversion run · …"                    (blue)
+          success  " ✓ bank · type", "Done · …"            (green)
+          filerow  the per-file rows under a ✓ group       (purple)
+          notice   " ⓘ …" informational notes              (yellow)
+          detail   their continuation / "· pending" rows   (dim)
+          problem  "Problem: …" reasons, "See <log>"       (orange)
+          error    ✗ / ⚠ / anything matching _ERROR_RE     (red)
+          info     everything else                         (white)
         """
+        stripped = line.lstrip()
+        if line.startswith(("═", "─")):
+            return "rule"
+        if stripped.startswith("Conversion run"):
+            return "heading"
+        if stripped.startswith(("Problem:", "See ", "Fix or remove", "(")):
+            return "problem"
+        if stripped.startswith(("✗", "⚠")) or "NOTHING was" in line:
+            return "error"
+        if stripped.startswith(("✓", "Done · ")):
+            return "success"
+        if stripped.startswith("ⓘ"):
+            return "notice"
+        if stripped.startswith("·") or line.startswith("   ") and not line.startswith("     "):
+            return "detail"
+        if _ERROR_RE.search(line):
+            return "error"
+        if line.startswith("     ") and stripped.rstrip().endswith("txns"):
+            return "filerow"
+        return "info"
+
+    def _log(self, text: str) -> None:
+        """Append text to the log pane, colouring each line by kind
+        (see _tag_for)."""
         self.log_pane.configure(state="normal")
         for line in text.splitlines(keepends=True):
-            stripped = line.lstrip()
-            if _ERROR_RE.search(line) or stripped.startswith("⚠"):
-                tag = "error"
-            elif stripped.startswith("✓") or stripped.startswith("Done · "):
-                tag = "success"
-            elif line.startswith("═") or line.startswith("─") or stripped.startswith("Conversion run"):
-                tag = "heading"
-            else:
-                tag = "info"
-            self.log_pane.insert("end", line, tag)
+            self.log_pane.insert("end", line, self._tag_for(line))
         self.log_pane.see("end")
         self.log_pane.configure(state="disabled")
         self.log_pane.update_idletasks()
 
-    def clear_files(self) -> None:
-        """Delete the old QFX files accumulated in 2_qfx_backup_files/.
-        These are the only files that are safe to throw away — they can
-        be regenerated from the CSV archive at any time. CSV files
-        (dropped or archived) are NEVER touched by this button."""
+    def delete_downloads(self) -> None:
+        """Delete the saved bank CSVs in 1_downloaded_bank_files/ — the
+        downloads the app renamed with a date stamp after converting
+        them. This is the ONLY place the app deletes bank files, and
+        only on an explicit, confirmed click. The generated QFX files
+        (root and 2_qfx_backup_files/) and any unconverted CSVs still
+        waiting in the root are never touched."""
+        title = "Delete Downloads"
         files = (
-            sorted(QFX_BACKUP_DIR.glob("*.qfx"))
-            if QFX_BACKUP_DIR.is_dir() else []
+            sorted(
+                f for f in ARCHIVE_DIR.iterdir()
+                if f.is_file() and f.suffix.lower() == ".csv"
+            )
+            if ARCHIVE_DIR.is_dir() else []
         )
         if not files:
             messagebox.showinfo(
-                "Clear QFX backups",
-                f"Nothing to clear — {QFX_BACKUP_DIR.name}/ is empty.",
+                title, f"Nothing to delete — {ARCHIVE_DIR.name}/ is empty.",
             )
             return
 
         if not messagebox.askyesno(
-            "Clear QFX backups",
-            f"Delete {len(files)} old QFX file(s) from "
-            f"{QFX_BACKUP_DIR.name}/?\n\n"
-            "These are outputs from previous runs and can be regenerated "
-            "from the saved bank CSVs at any time.\n"
-            "No CSV files are touched.",
-            icon="warning",
+            title,
+            f"Permanently delete {len(files)} saved bank download(s) from "
+            f"{ARCHIVE_DIR.name}/?\n\n"
+            "These are the original bank CSV files. Once deleted they "
+            "cannot be recovered or rebuilt — you would have to download "
+            "them from the bank again.\n\n"
+            "The QFX files are NOT touched.",
+            icon="warning", default="no",
         ):
             return
 
@@ -424,24 +562,28 @@ class App:
             except OSError as e:
                 errors.append(f"{f}: {e}")
 
-        self._log(f"\nCleared {deleted} old QFX file(s) from {QFX_BACKUP_DIR.name}/.\n")
+        self._log(f"\nDeleted {deleted} saved bank download(s) from {ARCHIVE_DIR.name}/.\n")
         for err in errors:
             self._log(f"  ⚠ Could not delete {err}\n")
         self._log("\n")
-        self.status.set(
-            f"Cleared {deleted} backup QFX file{'s' if deleted != 1 else ''}."
+        self._set_status(
+            f"Deleted {deleted} saved download{'s' if deleted != 1 else ''}.",
+            "warn" if errors else "info",
         )
 
     def convert(self) -> None:
         self.convert_btn.configure(state="disabled")
-        self.status.set("Converting…")
+        self._set_status("Converting…", "busy")
+        self.status_label.update_idletasks()
         buf = io.StringIO()
         rc = 0
         try:
             with redirect_stdout(buf), redirect_stderr(buf):
                 rc = convert.main([])
         except SystemExit as e:
-            rc = int(e.code) if isinstance(e.code, int) else 1
+            # A message (not a number) means a setup problem, e.g. a
+            # mistake in accounts.ini — nothing was attempted.
+            rc = int(e.code) if isinstance(e.code, int) else 2
             buf.write(f"\nError: {e}\n")
         except Exception as e:
             rc = 1
@@ -450,11 +592,14 @@ class App:
         raw = buf.getvalue()
         self._log(_format_run_output(raw))
         if rc == 0:
-            self.status.set("Done — all files converted successfully.")
+            self._set_status("Done — all files converted successfully.", "ok")
         elif rc == 1:
-            self.status.set("Done — some files were skipped (see logs/).")
+            if _converted_count(raw) > 0:
+                self._set_status("Done — but some files had problems (see above).", "warn")
+            else:
+                self._set_status("Nothing converted — fix the problems listed above.", "error")
         else:
-            self.status.set("Setup error — see log above.")
+            self._set_status("Setup error — see log above.", "error")
         self.convert_btn.configure(state="normal")
         # Pop open the folder when something new landed, so the fresh
         # QFX files are right in front of the user for import.

@@ -19,7 +19,6 @@ from intake import (
     ARCHIVE_DIR,
     IngestError,
     _all_digit_runs,
-    _extract_note,
     _match_filename_to_row,
     build_canonical_stem,
     plan_ingest,
@@ -57,54 +56,32 @@ def test_all_digit_runs(stem, expected):
 
 # ---------- note extraction --------------------------------------------------
 
-@pytest.mark.parametrize(
-    "stem,matched,expected_note",
-    [
-        # Trailing punctuation stripped, internal preserved
-        ("April2026_1234",       "1234", "April2026"),
-        ("April_2026_1234",      "1234", "April_2026"),
-        ("currentTransaction_1234", "1234", "currentTransaction"),
-        ("bk_download_5566778899", "5566778899", "bk_download"),
-        # Leading punctuation stripped
-        ("1234_April2026",       "1234", "April2026"),
-        # Both edges stripped
-        ("__1234_April2026__",   "1234", "April2026"),
-        # Only the digit run, nothing else
-        ("1234",                 "1234", ""),
-        # Internal hyphens and dots survive
-        ("Q1.export-2026_1234",  "1234", "Q1.export-2026"),
-    ],
-)
-def test_extract_note(stem, matched, expected_note):
-    assert _extract_note(stem, matched) == expected_note
-
-
 # ---------- canonical name construction --------------------------------------
 
 def test_build_canonical_stem_with_note():
     assert (
         build_canonical_stem("20260507", "bofa", "cc", "1234", "April2026")
-        == "20260507_bofa_cc_1234_(April2026)"
+        == "20260507 - bofa_cc_1234_(April2026)"
     )
 
 
 def test_build_canonical_stem_without_note():
-    assert build_canonical_stem("20260507", "bofa", "cc", "1234", "") == "20260507_bofa_cc_1234"
+    assert build_canonical_stem("20260507", "bofa", "cc", "1234", "") == "20260507 - bofa_cc_1234"
 
 
 def test_build_canonical_stem_collision_suffix_with_note():
     assert (
         build_canonical_stem("20260507", "bofa", "cc", "1234", "April2026", n=1)
-        == "20260507_bofa_cc_1234_(April2026_1)"
+        == "20260507 - bofa_cc_1234_(April2026)_1"
     )
     assert (
         build_canonical_stem("20260507", "bofa", "cc", "1234", "April2026", n=5)
-        == "20260507_bofa_cc_1234_(April2026_5)"
+        == "20260507 - bofa_cc_1234_(April2026)_5"
     )
 
 
 def test_build_canonical_stem_collision_suffix_without_note():
-    assert build_canonical_stem("20260507", "bofa", "cc", "1234", "", n=1) == "20260507_bofa_cc_1234_(1)"
+    assert build_canonical_stem("20260507", "bofa", "cc", "1234", "", n=1) == "20260507 - bofa_cc_1234_1"
 
 
 # ---------- filename → row matching ------------------------------------------
@@ -183,7 +160,7 @@ def test_plan_computes_canonical_archive_dest(drop_workspace):
 
     plan = plan_ingest(src, _rows(drop_workspace))
 
-    assert plan.dest == ARCHIVE_DIR / "20260507_bofa_cc_1234_(April2026).csv"
+    assert plan.dest == ARCHIVE_DIR / "20260507 - bofa_cc_1234_(April2026_1234).csv"
     assert plan.account_number == "4000111122221234"
     # Planning moves nothing.
     assert src.is_file()
@@ -196,13 +173,13 @@ def test_plan_uses_file_mtime_for_date_prefix(drop_workspace):
     _set_mtime(src, 2024, 3, 19)
 
     plan = plan_ingest(src, _rows(drop_workspace))
-    assert plan.dest.name == "20240319_bofa_cc_1234_(exp).csv"
+    assert plan.dest.name == "20240319 - bofa_cc_1234_(exp_1234).csv"
 
 
 def test_plan_collision_appends_numeric_suffix(drop_workspace):
     """A source that resolves to an already-archived canonical name gets
-    a `_N` suffix inside the parens."""
-    target = drop_workspace / ARCHIVE_DIR / "20260507_bofa_cc_1234_(April2026).csv"
+    a `_N` suffix."""
+    target = drop_workspace / ARCHIVE_DIR / "20260507 - bofa_cc_1234_(April2026_1234).csv"
     target.parent.mkdir()
     target.write_text("# pre-existing")
 
@@ -211,12 +188,13 @@ def test_plan_collision_appends_numeric_suffix(drop_workspace):
     _set_mtime(src, 2026, 5, 7)
 
     plan = plan_ingest(src, _rows(drop_workspace))
-    assert plan.dest.name == "20260507_bofa_cc_1234_(April2026_1).csv"
+    assert plan.dest.name == "20260507 - bofa_cc_1234_(April2026_1234)_1.csv"
 
 
 def test_plan_empty_note_collision_uses_bare_number(drop_workspace):
-    """Filename that's just digits → no note. Collision adds `(1)` etc."""
-    target = drop_workspace / ARCHIVE_DIR / "20260507_bofa_cc_1234.csv"
+    """Filename that's just digits: the original name (the digits) is
+    still kept whole. Collision adds `_1` etc."""
+    target = drop_workspace / ARCHIVE_DIR / "20260507 - bofa_cc_1234_(1234).csv"
     target.parent.mkdir()
     target.write_text("# pre-existing")
 
@@ -225,7 +203,7 @@ def test_plan_empty_note_collision_uses_bare_number(drop_workspace):
     _set_mtime(src, 2026, 5, 7)
 
     plan = plan_ingest(src, _rows(drop_workspace))
-    assert plan.dest.name == "20260507_bofa_cc_1234_(1).csv"
+    assert plan.dest.name == "20260507 - bofa_cc_1234_(1234)_1.csv"
 
 
 def test_plan_unmatched_file_raises(drop_workspace):
@@ -254,7 +232,7 @@ def test_plan_no_digits_unique_content_fallback(drop_workspace):
     _set_mtime(src, 2026, 5, 7)
 
     plan = plan_ingest(src, _rows(drop_workspace))
-    assert plan.dest.name == "20260507_bofa_cc_1234_(transactions).csv"
+    assert plan.dest.name == "20260507 - bofa_cc_1234_(transactions).csv"
     assert plan.account_number == "4000111122221234"
 
 
@@ -292,7 +270,13 @@ def test_plan_recognizes_already_canonical_filename(drop_workspace):
     src.write_text(BOFA_CSV)
 
     plan = plan_ingest(src, _rows(drop_workspace))
-    assert plan.dest.name == "20260507_bofa_cc_1234_(April2026).csv"
+    assert plan.dest.name == "20260507 - bofa_cc_1234_(April2026).csv"
+
+    # same for a file already in the current "YYYYMMDD - " form
+    src2 = drop_workspace / "20260507 - bofa_cc_1234_(March2026).csv"
+    src2.write_text(BOFA_CSV)
+    plan2 = plan_ingest(src2, _rows(drop_workspace))
+    assert plan2.dest.name == "20260507 - bofa_cc_1234_(March2026).csv"
 
 
 def test_plan_canonical_form_validates_format(drop_workspace):
@@ -317,8 +301,8 @@ def test_batch_converts_then_archives_messy_drop(drop_workspace):
     rc = convert.main([])
     assert rc == 0
     assert not src.exists()
-    assert (drop_workspace / ARCHIVE_DIR / "20260507_bofa_cc_1234_(April2026).csv").is_file()
-    assert (drop_workspace / "20260507_bofa_cc_1234_(April2026).qfx").is_file()
+    assert (drop_workspace / ARCHIVE_DIR / "20260507 - bofa_cc_1234_(April2026_1234).csv").is_file()
+    assert (drop_workspace / "20260507 - bofa_cc_1234_(April2026_1234).qfx").is_file()
 
 
 def test_batch_routes_usaa_savings_vs_checking_separately(drop_workspace):
@@ -336,13 +320,13 @@ def test_batch_routes_usaa_savings_vs_checking_separately(drop_workspace):
 
     rc = convert.main([])
     assert rc == 0
-    assert (drop_workspace / ARCHIVE_DIR / "20260507_usaa_sa_99988875678_(bk_download).csv").is_file()
-    assert (drop_workspace / ARCHIVE_DIR / "20260507_usaa_ca_55544439999_(bk_download).csv").is_file()
+    assert (drop_workspace / ARCHIVE_DIR / "20260507 - usaa_sa_5678_(bk_download_99988875678).csv").is_file()
+    assert (drop_workspace / ARCHIVE_DIR / "20260507 - usaa_ca_9999_(bk_download_55544439999).csv").is_file()
 
 
-def test_batch_validates_each_file_independently(drop_workspace):
-    """One good file, one bad file → good one converts + archives, bad
-    one stays in the root."""
+def test_batch_one_bad_file_blocks_the_whole_run(drop_workspace):
+    """One good file, one bad file → all-or-nothing: neither converts,
+    both stay in the root, nothing is archived."""
     import convert
 
     good = drop_workspace / "Apr2026_1234.csv"
@@ -354,9 +338,10 @@ def test_batch_validates_each_file_independently(drop_workspace):
 
     rc = convert.main([])
     assert rc == 1
-    assert (drop_workspace / ARCHIVE_DIR / "20260507_bofa_cc_1234_(Apr2026).csv").is_file()
-    assert not good.exists()
-    assert bad.is_file()  # bad file stays in the root
+    assert good.is_file()
+    assert bad.is_file()
+    assert not (drop_workspace / ARCHIVE_DIR).exists()
+    assert not list(drop_workspace.glob("*.qfx"))
 
 
 def test_batch_logs_unmatched_files(drop_workspace):
@@ -389,8 +374,8 @@ def test_batch_converts_digitless_file_via_content(drop_workspace):
     rc = convert.main([])
     assert rc == 0
     assert not src.exists()
-    assert (drop_workspace / ARCHIVE_DIR / "20260507_bofa_cc_1234_(transactions).csv").is_file()
-    assert (drop_workspace / "20260507_bofa_cc_1234_(transactions).qfx").is_file()
+    assert (drop_workspace / ARCHIVE_DIR / "20260507 - bofa_cc_1234_(transactions).csv").is_file()
+    assert (drop_workspace / "20260507 - bofa_cc_1234_(transactions).qfx").is_file()
 
 
 def test_batch_skips_non_csv_files(drop_workspace):
@@ -415,7 +400,7 @@ def test_batch_uppercase_csv_extension(drop_workspace):
 
     rc = convert.main([])
     assert rc == 0
-    assert (drop_workspace / ARCHIVE_DIR / "20260507_bofa_cc_1234_(exp).csv").is_file()
+    assert (drop_workspace / ARCHIVE_DIR / "20260507 - bofa_cc_1234_(exp_1234).csv").is_file()
 
 
 def test_f_mode_validates_format(drop_workspace, tmp_path):

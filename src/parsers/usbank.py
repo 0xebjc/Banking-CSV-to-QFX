@@ -14,6 +14,9 @@ US Bank's CSV does not include a unique reference number, so FITID is a
 deterministic SHA-1 of date + amount + transaction + name (with a #N
 suffix for same-day duplicates). Re-importing the same CSV produces
 the same FITIDs → YNAB / Quicken dedup.
+
+A row with an unreadable date or amount fails the whole file (ParseError)
+rather than being dropped.
 """
 
 from __future__ import annotations
@@ -25,7 +28,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import List, Optional
 
-from ofx import Transaction, stable_fitid
+from ofx import Transaction, raise_if_bad_rows, stable_fitid
 
 
 EXPECTED_HEADERS = ["Date", "Transaction", "Name", "Memo", "Amount"]
@@ -53,24 +56,23 @@ def validate(csv_path: Path) -> Optional[str]:
 
 def parse(csv_path: Path) -> List[Transaction]:
     out: List[Transaction] = []
-    skipped = 0
+    problems: List[str] = []
     same_day_seen: dict[tuple, int] = defaultdict(int)
     with csv_path.open(encoding="utf-8-sig", newline="") as f:
         reader = csv.DictReader(f)
         for row in reader:
+            line = reader.line_num
             date_str = (row.get("Date") or "").strip()
-            if not date_str:
-                skipped += 1
-                continue
+            raw_amount = (row.get("Amount") or "").strip()
             try:
                 dt = datetime.strptime(date_str, "%Y-%m-%d")
             except ValueError:
-                skipped += 1
+                problems.append(f"line {line}: date '{date_str}' is not YYYY-MM-DD")
                 continue
             try:
-                amount = Decimal((row.get("Amount") or "0").strip())
+                amount = Decimal(raw_amount or "0")
             except InvalidOperation:
-                skipped += 1
+                problems.append(f"line {line}: amount '{raw_amount}' is not a plain number")
                 continue
 
             transaction = (row.get("Transaction") or "").strip()
@@ -111,6 +113,5 @@ def parse(csv_path: Path) -> List[Transaction]:
                     check_num=check_num,
                 )
             )
-    if skipped:
-        print(f"[usbank] Skipped {skipped} unparseable rows")
+    raise_if_bad_rows("usbank", problems)
     return out
