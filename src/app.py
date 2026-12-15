@@ -621,13 +621,6 @@ class App:
         else:
             self._set_status("Setup error — see log above.", "error")
         self.convert_btn.configure(state="normal")
-        # Pop open the folder when something new landed, so the fresh
-        # QFX files are right in front of the user for import.
-        if rc in (0, 1) and _converted_count(raw) > 0:
-            try:
-                _open_in_file_manager(Path.cwd())
-            except OSError:
-                pass  # no file manager available — the log still shows the path
 
 
 def main() -> None:
